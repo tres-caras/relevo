@@ -188,15 +188,34 @@ version, the trust inputs or the revocations change, and it is dropped at expiry
 
 ## 6. What the receiver remembers
 
-**Decisions follow their inputs.**
+**Decisions follow their inputs.** Each decision record stores what it depended on:
 
-- Accepted ids are a set used to drop duplicates. An accepted id is never shown twice.
-- Rejections are keyed by the file's digest, not by its id: `sha256(.md)` and `sha256(.sig)`.
-  Otherwise an invalid file placed first at a path could get that id rejected for good. A
-  different file at the same path is a new decision.
-- Held records are keyed by the signing key, as in 0.1.1.
-- `newer` records are keyed by the file digest plus the trust and revocation state.
-- Expired files are recorded by digest and dropped from the record after their expiry.
+- the path and the file modes;
+- `sha256` of the `.md` and of the `.sig`;
+- the pinned mailbox id;
+- a digest of the effective signers and of the revocation list.
+
+A record is reused only while those match. Any change to the bytes, the path or the pin is
+a new decision, held messages included. So an invalid file placed first at a path can't get
+that id rejected for good. The one exception is the 0.1.1 rule for held messages: when only
+the trust inputs changed and the change doesn't touch the held message's own key, it stays
+held without being checked again.
+
+**Three states for a message that passed verification,** so reading stays the person's
+step:
+
+- **verified**: checked and waiting. Background work (the watcher, a ring with wake off)
+  only ever reaches this state.
+- **announced**: a notice named it. That stops further wakes for it; it doesn't stop the
+  text from being shown.
+- **read**: its text was written out and flushed (the hook in a turn the person started, or
+  `/relevo:inbox`). Only this state stops the text from being shown again. An id is never
+  shown twice.
+
+**Expired and rejected records stay while their file is in the tree.** So an unchanged file
+isn't checked again on every run. They are dropped when the file is gone. If a writer piles
+up files, the oldest records go first once a cap (10,000 records) is reached. Losing one only
+costs a check again later.
 
 **Reinsertion after losing local state: accepted limitation.** If `state.json` is lost,
 anyone with write access can delete the original pair and add it back, and it is accepted
@@ -313,13 +332,18 @@ files or grow the history. Jitter caps none of that. These do:
 
 - Fetches go through the gate: at most one per poll interval, one per 10 seconds from rings,
   with backoff on failure.
-- Each check has the hook's time bounds: an 11-second soft budget and a 13-second hard cut
-  for every git call. Files not verified wait for the next check, as in 0.1.1.
+- Each check has the hook's time bounds: an 11-second soft budget and a 13-second hard cut.
+  The cut applies to every subprocess, `git` and `ssh-keygen` alike, and kills each one's
+  whole process group. Files not verified wait for the next check, as in 0.1.1. Output read
+  from a subprocess (a tree listing, a blob) is read with a size cap; past the cap, the
+  check stops.
 - Each check starts at most 200 new candidate files. A file that keeps failing gets at most
   2 seconds and only on a new fetch (`trouble`, as in 0.1.1).
-- **Storage.** If `mailbox.git` grows past a local limit (512 MB by default), the watcher
-  stops and delivery stops. The person sees why in `relevo status` and decides what to do.
-  Relevo deletes nothing on its own.
+- **Storage.** git has no client-side limit on how much one fetch downloads. So while a
+  fetch runs, Relevo watches the size of `mailbox.git` and its temporary pack files, and
+  kills the fetch's process group when they pass a local limit (512 MB by default). After
+  that, the watcher stops and delivery stops. The person sees why in `relevo status` and
+  decides what to do. Relevo deletes nothing on its own.
 
 ## 9. Wake
 
@@ -328,9 +352,11 @@ on that machine.
 
 ### How it would work
 
-- **The watcher is a hook.** `Stop` runs `relevo watch` as a hook with `asyncRewake: true`
-  (Appendix A, Q1). It runs in the background, and when it exits with code 2, Claude Code
-  wakes the session and shows its stderr to Claude.
+- **The watcher is a hook.** With the `poll` trigger, `Stop` runs `relevo watch` as a hook
+  with `asyncRewake: true` (Appendix A, Q1a). With `doorbell`, the `FileChanged` hook on
+  `RELEVO_HOME/ring` runs the same check with `asyncRewake: true` (Q6), so no process stays
+  running between rings. Either way it runs in the background. When it exits with code 2,
+  Claude Code wakes the session and shows its stderr to Claude.
 - **It doesn't run in `-p`.** There, async hooks are killed when the session ends (Q5), and
   a run in `-p` has no person to tell.
 - **The notice arrives wrapped.** Claude sees it inside
@@ -338,7 +364,8 @@ on that machine.
   from command …", followed by the notice. That wrapper comes from Claude Code, so the notice
   has to read correctly inside it.
 - **The notice is fixed.** The watcher prints:
-  `Relevo: 1 new message from alice (suggest). Tell your user. The text waits for their next prompt or /relevo:inbox.`
+  `Relevo: 1 new message from alice (suggest). Tell your user. They can read it with /relevo:inbox. [wake 3f9a1c0b]`
+  The bracket holds a random nonce (arming rule 3).
   - Sender names come only from verified signers.
   - **It never includes the body.** A turn nobody started sees no text from another person.
 
@@ -355,11 +382,28 @@ The watcher arms only when all of these hold:
    - `dontAsk` still runs pre-approved tools;
    - in `bypassPermissions` nobody approves anything.
 
-   Even `default` can have broad allow rules; see the residual risk below. `plan` is
-   still open: in one test, a `plan` turn turned into `acceptEdits` (Appendix A, Q4b).
+   Even `default` can have broad allow rules; see the residual risk below. A mode can also
+   change inside a turn. In `-p`, `auto` fell back to `default` on its own. In `plan`, the
+   person approving a plan switches the session to `acceptEdits` (Appendix A, Q4a and
+   Q4b). So the rule reads the `Stop` of each turn, not the mode the turn started in.
 3. **The mode is checked again.** Each `Stop` and `UserPromptSubmit` compares
    `permission_mode` with the one the lease recorded. A different one cancels the watcher.
-   (SessionStart doesn't carry `permission_mode` (Appendix A, Q4), so it can't arm one.)
+   SessionStart doesn't carry `permission_mode` (Appendix A, Q4), so it can't arm one.
+   - **The gap.** A change made while the session sits idle (Shift+Tab) runs no hook
+     (Q4b). A watcher armed in `default` can still fire after the person switched to
+     another mode.
+   - **What closes it.** The wake's notice carries a random nonce, which the watcher also
+     writes to `state.json` before it exits. The woken turn fires `UserPromptSubmit` with
+     the wrapped notice as its prompt and the current `permission_mode` (Q3a). Relevo's hook
+     on that event checks the mode. If the prompt carries the nonce and the mode isn't
+     `default` or `plan`, it returns `decision: "block"`, so the woken turn never reaches
+     the model.
+   - **What the nonce is for.** It lets Relevo recognise its own wake, only to restrict it.
+     A turn with the nonce never counts as the person's and never gets message text. A turn
+     without it isn't assumed to be the person's either (rule in section 7).
+   - **Tested on 2.1.235** with a stand-in hook (Appendix A, Q8): the blocked woken turn
+     never reached the model, and the person saw that it was blocked. It still has to be
+     tested with Relevo itself (release conditions below).
 4. The context is supported: the hook environment says `CLAUDE_CODE_ENTRYPOINT=cli`. In
    `-p` it said `sdk-cli` (Appendix A, Q7). The variable isn't documented, so any other value,
    or none, means it doesn't arm. If it changes, wake stops arming, which is the safe
@@ -368,9 +412,9 @@ The watcher arms only when all of these hold:
 
 ### Announced is not read
 
-- **Announced ids.** `state.json` keeps `announced` ids apart from read ones. The watcher
-  writes the id to it, atomically, before it exits with 2. It wakes only for verified ids
-  that are not announced yet. Without this, one pending message plus a writer moving the tip
+- **Announced ids.** The watcher marks an id announced (section 6) atomically, before it
+  exits with 2. It wakes only for verified ids that are not announced yet; their text stays
+  available to `/relevo:inbox`. Without this, one pending message plus a writer moving the tip
   would wake Claude after every `Stop`.
 - **Cooldown.** At least 10 minutes between two wakes of the same session. Messages that
   arrive in between collapse into one notice.
@@ -381,18 +425,45 @@ The watcher arms only when all of these hold:
 
 ### The lease, and its lifecycle
 
-- **The lease is separate.** The watcher holds `watch.lease`, not `state.lock`. The lease
-  records the session id, pid, permission mode, start time and an expiry. The watcher takes
-  `state.lock` only for short transactions (the gate, verifying, recording announced), so
-  polling never blocks normal delivery.
-- **One watcher, owned by one session.** Only the session named in the lease can wake. A
-  `Stop` from another session doesn't take over a live lease. A lease is stale when its pid
-  is gone or it has expired, and a stale lease can be replaced.
-- **Cancelling.** `SessionEnd` removes the lease and stops the watcher. A mode change does
-  too.
-- **It ends at its own deadline,** a few minutes, below the hook `timeout`; the next `Stop`
-  arms a new one. In the tests, a hook that ran past its `timeout` was killed (exit 143) and
-  did not wake anything (Appendix A, Q1b).
+- **The lease belongs to the session, not to a hook.**
+  - **What it holds.** `watch.lease` records the session id, the pid of that session's
+    Claude Code process, a generation number, the permission mode and when it was last
+    renewed.
+  - **Renewal.** Every `UserPromptSubmit` and `Stop` of that session renews it, and so does
+    the polling watcher on each cycle.
+  - **When it's stale.** When that Claude Code process is gone, or the lease hasn't been
+    renewed within its expiry (12 hours). A stale lease can be replaced.
+  - **Doorbell sessions have no watcher between rings,** so for them the lease is the whole
+    record of who owns wake.
+- **One owner.** Only the session named in the lease can wake: a `FileChanged` hook in any
+  other session fetches but never exits 2. A `Stop` from another session doesn't take over
+  a live lease.
+- **Cancelling is scoped to the owner.** `SessionEnd`, or a mode change, removes the lease
+  only when the session id and generation match. Another session can't cancel the owner.
+- **Short lock transactions.** The watcher verifies outside `state.lock`, against the
+  fetched tip as a fixed snapshot. Then it takes the lock briefly to check that the tip and
+  the trust inputs it used are still current, and records the results. If they changed, it
+  throws its work away. A hook that finds the lock busy skips, as today, so a long check
+  never makes a prompt wait.
+- **The polling watcher covers the idle time.** It keeps running until one of these
+  happens:
+  - it wakes the session;
+  - its session ends;
+  - it reaches its own deadline (8 hours), set below the hook `timeout` (the tests accepted
+    86,400 s).
+
+  During a cooldown it keeps polling but doesn't wake. After a wake, the woken turn's
+  `Stop` arms the next watcher, which respects the cooldown that is still running. So an
+  idle session stays covered until the deadline, and the next prompt re-arms.
+- **A ring during a cooldown isn't lost.** The `FileChanged` hook fetches and verifies at
+  once, then waits out the rest of the cooldown in the background (an `asyncRewake` hook
+  can run that long). It checks the arming rules again and wakes for whatever is verified
+  and not yet announced. Only one such wait runs per session, recorded in the lease; more
+  rings during it fold into it. If the session ends or the rules no longer hold, nothing
+  wakes, and the message waits for the person's next prompt or `/relevo:inbox`, as with
+  wake off. In the
+  tests, a hook that ran past its `timeout` was killed (exit 143) and woke nothing
+  (Appendix A, Q1b).
 - **It doesn't outlive its session.** In an interactive session, a background hook kept
   running after the session ended (Appendix A, Q1c). So the watcher checks every cycle that
   its parent is still the Claude Code process that started it, and exits when it isn't.
@@ -406,7 +477,8 @@ The watcher arms only when all of these hold:
   any tool, or run commands its permissions already allow. The guard only catches some Bash
   text, so it is a speed bump, not a wall.
 - **The permission mode is only part of the picture.** Arming only in `default` and `plan`
-  helps, but even `default` can carry broad allow rules.
+  helps, but even `default` can carry broad allow rules, and a person approving a plan
+  moves a session out of `plan`.
 - **Turn origin.** On 2.1.235 a woken turn fires `UserPromptSubmit` like a typed one, with
   the same input keys. Some signals exist, but none is a contract:
   - the wrapped prompt text, which a person can also type;
@@ -419,8 +491,13 @@ The watcher arms only when all of these hold:
   and approval inside Claude Code
   ([anthropics/claude-code#87954](https://github.com/anthropics/claude-code/issues/87954)).
 
-**Release condition.** Wake ships only with tests showing that no message body reaches the
-model on any automatic path in a wake-started session, `hook_run` included.
+**Release conditions.** Wake ships only with tests, run with Relevo itself (Appendix A
+used a stand-in hook), showing:
+
+- no message body reaches the model on any automatic path in a wake-started session,
+  `hook_run` included;
+- the `UserPromptSubmit` block stops a woken turn when the mode has changed (it did with a
+  stand-in hook, Appendix A Q8).
 
 ## 10. Review: 18 points and what changed
 
@@ -441,15 +518,15 @@ A4 | Namespace migration was missing | Two effective files from the same validat
 A5 | Carry the revocation rules over, not just "a check" | Sticky union, fail-closed, pinned ∩ current, conflicting keys dropped, revoked keys left out of the file and passed with `-r`, Relevo's own fingerprint check, held by key (section 3)
 A6 | Reinsertion after losing local state | **Accepted limitation**: re-adding the original pair is accepted again until expiry (30 days at most). The history check was the slow lookup, and v1 was already replayable after a rollback or a state loss (section 6)
 A7 | `newer` had no verifiable envelope | A frozen six-line envelope from v2 on; signature, mailbox pin, recipient, path and expiry checked before `newer`; a different envelope means a new folder that old clients ignore (sections 3 and 4)
-A8 | Cached decisions must follow their inputs | Rejections keyed by file digest; `newer` by digest plus trust state; held by key; accepted ids kept apart for dropping duplicates (section 6)
+A8 | Cached decisions must follow their inputs | Every decision records its inputs (path, modes, file digests, mailbox pin, trust and revocation digests) and is reused only while they match, held messages included. Separate verified, announced and read states; accepted ids kept apart for dropping duplicates (section 6)
 A9 | Routing between the folders | `inbox/` only v1, `msg/` only versioned; both files regular and size-bounded; one five-message budget for both (section 4)
 A10 | The repository's `format` can be rolled back | A local sender floor that only rises, an unknown `format` refused, a rollback ignored with a warning; `min_format 2` is still needed on the receiver (section 5)
 B1 | The notice doesn't limit what the woken Claude does | Residual risk stated plainly; release only with tests showing no body on any automatic path (section 9)
 B2 | Telling who started the turn blocks release | Tested (Appendix A, Q3): on 2.1.235 it can't be told reliably, so in a wake-enabled session every automatic path shows only the notice, and the text waits for `/relevo:inbox` (sections 7 and 9)
-B3 | Refuse bypass, and the mode name alone isn't enough | Arms only in `default` and `plan`; missing or unknown modes are refused; a mode change cancels the watcher (section 9)
+B3 | Refuse bypass, and the mode name alone isn't enough | Arms only in `default` and `plan`, read from each turn's `Stop`; missing or unknown modes are refused; each `UserPromptSubmit` and `Stop` checks the mode again. A change made while idle runs no hook, so the woken turn's `UserPromptSubmit` blocks it when the mode isn't `default`; that block stopped a woken turn in the tests (section 9, Appendix A Q8)
 B4 | Keep "announced" apart from "read" | `announced` written atomically before exit 2; 10-minute cooldown; notices collapse; 3 wakes per session, refilled only by the person (section 9)
-B5 | Bound the work a writer can cause | One gate for every fetch (interval, doorbell minimum, backoff); per-check time bounds; 200 new candidates per check; a storage limit that stops the watcher (section 8)
-B6 | Watcher ownership and lifecycle | A lease tied to the session, separate from `state.lock`, with short transactions, cancellation and recovery of stale leases; `-p` detected and refused explicitly (section 9, Appendix A)
+B5 | Bound the work a writer can cause | One gate for every fetch (interval, doorbell minimum, backoff); time bounds that kill each subprocess's process group, `ssh-keygen` included; size-capped reads; 200 new candidates per check; a storage limit enforced while the fetch runs (section 8)
+B6 | Watcher ownership and lifecycle | A lease tied to the session's Claude Code process, renewed by its hooks, separate from `state.lock`. Cancelling is scoped to the owner; verification runs outside the lock; the polling watcher covers idle time up to its deadline; `-p` is detected and refused explicitly (section 9, Appendix A)
 E1 | Keep the transport open, with a tighter contract | Bounded listing and reads, one snapshot id per check, exact bytes, a trust read that fails explicitly; no remote data picks an adapter; authenticity also depends on the trust and revocation rules (section 11)
 E2 | Separate wake from delivery | Three separate local settings (section 7); levels closed; envelope frozen; local hardening and revocation updates need no new wire format (section 11)
 
@@ -461,7 +538,8 @@ Transport | Open, named and versioned | The interface lists names under a prefix
 Trigger (doorbell) | Open, local | Anything local can update `RELEVO_HOME/ring`. It carries no data (section 8).
 Level | Closed | A fixed list per format version: `notify`, `suggest`. A level changes only the wording of the frame, never what the receiver may do. `act` is refused for good, not reserved.
 Content, wake, trigger | Closed, local | Section 7. Never carried in a message.
-Envelope, header keys, trust, revocation, framing | Closed | Changing any of them is a new format version, except local verification hardening and revocation updates, which need no new wire format.
+Envelope | Closed for good under `msg/` | A different envelope needs a new top folder (`msg3/`), not a new version number under `msg/` (section 3).
+Header keys after the envelope, trust, revocation, framing | Closed | Changing any of them is a new format version, except local verification hardening and revocation updates, which need no new wire format.
 
 ## Appendix A. Feasibility on Claude Code 2.1.235
 
@@ -494,10 +572,11 @@ Q | Question | Observed | Evidence | UNVERIFIED
 3b | A typed prompt that arrives with a wake | The wake's turn ran first. The prompt typed 0.3 s after the wake waited and then ran as a separate turn. Each turn had its own `UserPromptSubmit` and `prompt_id`; nothing was merged or lost. | Hook log: wake (+11.2) → `UserPromptSubmit` with the wrapped text (+11.3) → `Stop` with `stop_hook_active: true` (+13.0) → `UserPromptSubmit` «Reply with the single word two.» (+13.1) → `Stop` with `stop_hook_active: false`. | A prompt typed in the same instant as the wake
 3c | Compaction | `/compact` ran `PreCompact` (`trigger: manual`), then `SessionStart` with `source: compact`. Neither carries `permission_mode`, and **no `UserPromptSubmit` fired for `/compact`**. The next typed prompt fired `UserPromptSubmit` as usual. | Hook log: `PreCompact` (+38.6) → `SessionStart {source: compact}` (+54.7) → `UserPromptSubmit` «…five.» (+61.0). | Automatic compaction, and a wake during compaction
 4a | Does the input carry `permission_mode`? Which values? | `UserPromptSubmit` and `Stop` carry it; **`SessionStart` doesn't (the key is missing)**, and neither does `FileChanged` or `PreCompact`. In `-p`, `default`, `acceptEdits`, `plan`, `dontAsk` and `bypassPermissions` arrived as given. `auto` arrived as `auto` on `UserPromptSubmit`, and then as `default` on `Stop` in the same turn: the session switched itself (a `status` event with `permissionMode: "default"`, probably because auto mode isn't available for that model). | Six `-p` runs, one per mode. `SessionStart` keys: `cwd, hook_event_name, session_id, source, transcript_path`. | Why `auto` fell back
-4b | A mode change mid-session | Seen on the next `UserPromptSubmit`/`Stop`: after Shift+Tab, `default` → `acceptEdits` → `plan`. **The mode also changed inside a turn without a key from the test driver.** In `plan`, Claude wrote a plan and called `ExitPlanMode`. The transcript recorded the plan as approved, and that turn's `Stop` said `acceptEdits`. No hook runs on a mode change itself. | Hook log: «six» `acceptEdits`/`acceptEdits`; «seven» `UserPromptSubmit` `plan`, `Stop` `acceptEdits`. Transcript: `ExitPlanMode` → «User has approved your plan», then `permission-mode: acceptEdits`. | Why the plan was approved with no key sent (possibly the test driver)
+4b | A mode change mid-session | Seen on the next `UserPromptSubmit`/`Stop`: after Shift+Tab, `default` → `acceptEdits` → `plan`. No hook runs on the change itself. In `plan`, Claude wrote a plan and called `ExitPlanMode`. The test driver's next Shift+Tab landed in the plan-approval dialog about 3 s later and approved it, so the session went to `acceptEdits`, and that turn's `Stop` said so. This is not a spontaneous change: it is the driver's key, and it shows that a plan approval changes the mode inside a turn. | Hook log: «six» `acceptEdits`/`acceptEdits`; «seven» `UserPromptSubmit` `plan`, `Stop` `acceptEdits`. Transcript: `ExitPlanMode` at t, «User has approved your plan» at t+3.2 s, within a few tenths of a second of the driver's Shift+Tab. | —
 5 | In `-p`, can an async hook wake anything before the session closes? | It can't start a new turn after the last answer: a plain `async` hook is cancelled at teardown. An `asyncRewake` hook that finishes while a turn is still running is delivered into that turn, as a queued command (Q1a). | `-p` runs: one `UserPromptSubmit` per run (none for the wake), `num_turns: 2`. | —
-6 | Can `FileChanged` serve as the doorbell? Can it wake? | **Yes, for a path outside the project**, named in `watchPaths` by a `SessionStart` hook. Creating that file fired `FileChanged` (`event: "add"`) within a second. An `asyncRewake` `FileChanged` hook that exited 2 woke the idle session (the next `UserPromptSubmit` carried the wrapped text). A file in the project folder named only through the matcher (`ring.txt`), created after the session started, did not fire within 15 s. `FileChanged` input has no `permission_mode`. | Hook log: `FileChanged {file_path: <home>/ring, event: add}` → `UserPromptSubmit` with `<task-notification>…` at the same second. | Repeated rings; whether a file that already exists fires on `change`
+6 | Can `FileChanged` serve as the doorbell? Can it wake? | **Yes, for a path outside the project**, named in `watchPaths` by a `SessionStart` hook. Creating that file fired `FileChanged` (`event: "add"`) within a second. An `asyncRewake` `FileChanged` hook that exited 2 woke the idle session (the next `UserPromptSubmit` carried the wrapped text). **Repeated rings work.** In a second run the file already existed, and updating its mtime (what `relevo ring` would do) fired `FileChanged` with `event: "change"` each time; each ring woke the session. Three rings 0.2 s apart produced a single `FileChanged`. After `/compact` a ring still fired and woke the session (the `SessionStart` hook with `source: compact` returned `watchPaths` again). A file in the project folder named only through the matcher (`ring.txt`), created after the session started, did not fire within 15 s. `FileChanged` input has no `permission_mode`. | Hook log: `FileChanged {file_path: <home>/ring, event: add}` → `UserPromptSubmit` with `<task-notification>…` in the same second; second run: `FileChanged {event: change}` → woken turn, three times out of three, burst → one event. | Whether the watch survives compaction without `SessionStart` returning `watchPaths` again
 7 | Can a hook tell `-p` from an interactive session? | Through the environment: `CLAUDE_CODE_ENTRYPOINT` was `sdk-cli` in `-p` and `cli` in the interactive session. | Logged by `SessionStart` and `UserPromptSubmit` hooks in both kinds of session. | Whether it stays that way: it isn't documented
+8 | Does `decision: "block"` from `UserPromptSubmit` stop a woken turn? | **Yes.** A `UserPromptSubmit` hook blocked the prompt when it carried the test signal. The woken turn never reached the model: no reply and no `Stop`. The person saw "UserPromptSubmit operation blocked by hook", the reason and the original (wrapped) prompt. | Hook log: wake → `UserPromptSubmit` (blocked) and nothing after it; terminal: `UserPromptSubmit operation blocked by hook: … Original prompt: <task-notification>…`. | —
 
 **Decisions from these results.**
 
@@ -506,18 +585,18 @@ Result | Decision
 A woken idle session runs a full turn (Q2) | `wake` is feasible on 2.1.235 and stays in the proposal, off by default.
 `UserPromptSubmit` fires on woken turns, and nothing documented tells them apart (Q3a) | With wake on, every automatic path shows only the notice, the person's turns included. The text waits for `/relevo:inbox` (section 7).
 `SessionStart`, `FileChanged` and `PreCompact` have no `permission_mode` (Q4a, Q6, Q3c) | Only `Stop` arms the watcher. A ring uses the mode the lease recorded, and `UserPromptSubmit` and `Stop` check it again.
-The mode changes mid-session, sometimes inside a turn, with no hook for the change itself (Q4a, Q4b) | Arm only when that turn's `Stop` says `default` or `plan`. Any other value, a missing one or a change cancels the watcher. `plan` became `acceptEdits` within one turn, so whether to allow `plan` at all is left open for review.
+The mode changes mid-session, sometimes inside a turn, with no hook for the change itself (Q4a, Q4b) | Arm only when that turn's `Stop` says `default` or `plan`. Any other value, a missing one or a change cancels the watcher. A change made while idle is caught by the woken turn's `UserPromptSubmit`, which blocks the turn (Q8).
 A hook past its `timeout` is killed and wakes nothing; a plain `async` hook outlives an interactive session (Q1b, Q1c) | The watcher has its own deadline below `timeout`, and it exits when its parent Claude Code process is gone.
 `asyncRewake` works the same in plugin hooks (Q1a) | It can ship in the plugin's `hooks.json`; no user settings needed.
 In `-p`, nothing wakes after the last answer (Q5) | No watcher in `-p`. It is detected with `CLAUDE_CODE_ENTRYPOINT`, and anything but `cli` doesn't arm (Q7).
-A `FileChanged` hook on a `watchPaths` path wakes an idle session (Q6) | The doorbell needs no polling process: `SessionStart` returns `RELEVO_HOME/ring` in `watchPaths` (section 8).
+A `FileChanged` hook on a `watchPaths` path wakes an idle session, ring after ring, and close rings arrive as one (Q6) | The doorbell needs no polling process: `SessionStart` returns `RELEVO_HOME/ring` in `watchPaths` on every source, `compact` included (section 8).
 The wake reaches Claude wrapped as "Stop hook feedback … Stop hook blocking error" (Q1a) | The notice's wording has to make sense inside that wrapper.
 
 **Side effects of the tests.**
 
 - Trusting each throwaway folder added an entry for it to the user's Claude Code state
   file.
-- In the `plan` turn, Claude wrote its plan file to the user's plans folder. It was
+- In the `plan` turn, Claude wrote its plan file to the user's plans folder. The file was
   deleted after the run.
 
 ## Appendix B. Sources
