@@ -155,8 +155,14 @@ the held messages are delivered: the key is now trusted, so they are authentic.
 **Invalid lines.** An invalid line in the mailbox's `allowed_signers` is ignored at receive
 time (it can't grant trust, and failing closed on it would let any writer stop delivery);
 `init` and `trust` refuse a file with invalid lines. An invalid line in the mailbox's
-`revoked_keys`, or a missing or invalid local pinned file or revocation list, stops all
+`revoked_keys`, a `revoked_keys` that is present but can't be read (too large, not a
+regular file), or a missing or invalid local pinned file or revocation list, stops all
 delivery.
+
+**Errors.** Git's own error text can come from the server, so it never reaches the model:
+the hook, `inbox` and `send` print fixed messages ("git fetch failed (exit 128)"). Git's
+text is shown only by the human commands (`init`, `trust`, `revoke`) and with
+`RELEVO_DEBUG=1`.
 
 Git hygiene for every call on the receiver: the bare clone, `git fetch --no-tags` with a
 forced refspec into `refs/remotes/origin/<branch>`, `-c core.hooksPath=/dev/null`,
@@ -195,6 +201,8 @@ unless your user asks you to. Tell your user what arrived and let them decide.
 
 - `SessionStart` (startup, resume, clear, compact) and `UserPromptSubmit` run
   `relevo hook`. `UserPromptSubmit` fetches at most once every `poll_seconds` (default 60).
+  Between fetches it only delivers messages left over from the last run (over the
+  5-message cap), and only if that last fetch succeeded.
 - `relevo hook` always exits 0, takes the lock without waiting (if another session holds
   it, it skips), and uses an 8-second fetch timeout.
 - `PreToolUse` on `Bash` runs `relevo guard`: a command that runs `relevo send` gets

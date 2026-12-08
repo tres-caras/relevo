@@ -58,7 +58,20 @@ class Fail(Exception):
 
 
 class GitError(Fail):
-    pass
+    """str() is generic and fixed: a git server controls stderr, and our messages reach the
+    model. git's own words (cleaned, truncated) live in .detail and are shown only to a human
+    (init/trust/revoke on a TTY) or with RELEVO_DEBUG=1."""
+
+    def __init__(self, msg, detail=""):
+        Fail.__init__(self, msg)
+        self.detail = detail
+
+
+def shown(e):
+    text = str(e)
+    if isinstance(e, GitError) and e.detail and (not BATCH or os.environ.get("RELEVO_DEBUG") == "1"):
+        text += ": " + e.detail
+    return text
 
 
 class Reject(Exception):
@@ -139,12 +152,13 @@ def run_git(args, git_dir=None, cfg=(), input=None, timeout=30, env_extra=None,
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=timeout, env=env, **kw)
     except subprocess.TimeoutExpired:
-        raise GitError("git %s timed out after %ss" % (args[0], timeout))
+        raise GitError("git %s timed out" % args[0])
     except OSError as e:
-        raise GitError("cannot run git: %s" % e)
+        raise GitError("cannot run git")
     if check and p.returncode != 0:
         err = p.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise GitError("git %s failed: %s" % (args[0], err[-1] if err else "exit %d" % p.returncode))
+        raise GitError("git %s failed (exit %d)" % (args[0], p.returncode),
+                       clean(err[-1])[:200] if err else "")
     if binary:
         return p.stdout if p.returncode == 0 else None
     return p.stdout.decode("utf-8", "replace") if (p.returncode == 0 or check) else None
@@ -346,6 +360,15 @@ def local_tip(cfg):
     return out.strip()
 
 
+def path_state(mb, tip, path):
+    """'absent', or (mode, type) of the entry at `path` in the tip tree."""
+    out = run_git(["ls-tree", "-z", tip, "--", path], git_dir=mb)
+    if not out.strip("\0"):
+        return "absent"
+    meta = out.split("\t", 1)[0].split()
+    return (meta[0], meta[1])
+
+
 def read_blob(mb, tip, path, limit=262144):
     """Contents of `path` at `tip` as text, or None if it is not a regular blob there."""
     spec = "%s:%s" % (tip, path)
@@ -519,7 +542,19 @@ def check_mailbox(cfg, state, tip, now):
     if bad:
         res.blocked = "local revocation list has an invalid line; nothing delivered"
         return res
-    remote_text = read_blob(mb, tip, REVOKED_PATH)
+    # "absent at the tip" is fine (the local list stands); "present but unreadable" is not:
+    # it could hide revocations we have not merged, so fail closed.
+    st_rev = path_state(mb, tip, REVOKED_PATH)
+    remote_text = None
+    if st_rev != "absent":
+        if st_rev != ("100644", "blob"):
+            remote_text = None
+            res.blocked = "the mailbox's revoked_keys could not be read; nothing delivered"
+            return res
+        remote_text = read_blob(mb, tip, REVOKED_PATH)
+        if remote_text is None:
+            res.blocked = "the mailbox's revoked_keys could not be read; nothing delivered"
+            return res
     if remote_text is not None:
         remote, bad = parse_revoked(remote_text)
         if bad:
@@ -654,7 +689,7 @@ def cmd_hook(args):
         hook_run(cfg, event)
     except Exception as e:   # a hook must never break the session
         try:
-            emit(event, None, "Relevo: internal error (%s); nothing delivered." % str(e)[:200])
+            emit(event, None, "Relevo: internal error (%s); nothing delivered." % type(e).__name__)
         except Exception:
             pass
     return 0
@@ -669,8 +704,8 @@ def hook_run(cfg, event):
         now = now_ts()
         poll = int(cfg.get("poll_seconds", 60))
         if event == "UserPromptSubmit" and now - state.get("last_attempt", 0) < poll:
-            if not state.get("backlog"):
-                return                       # throttled: no fetch, nothing to say
+            if not state.get("backlog") or state.get("last_fetch", 0) < state.get("last_attempt", 0):
+                return                       # throttled: no fetch; never serve a stale tip after a failed fetch
             tip = state.get("last_tip")      # leftovers from a previous run: use the last fetch
             if not tip:
                 return
@@ -795,7 +830,7 @@ def cmd_inbox(args):
         finally:
             lock.release()
     except Exception as e:
-        say_inbox(args, "Relevo could not check the mailbox: %s" % e)
+        say_inbox(args, "Relevo could not check the mailbox (%s)." % (str(e) if isinstance(e, Fail) else type(e).__name__))
     return 0
 
 
@@ -839,7 +874,7 @@ def build_commit(cfg, tip, files, message):
             return run_git(["commit-tree", "-S", "-p", tip, "-m", message, tree], git_dir=mb,
                            cfg=["user.signingkey=%s" % key], env_extra=env).strip()
         except GitError as e:
-            raise Fail("could not sign the commit with %s (%s)" % (key, e))
+            raise Fail("could not sign the commit with %s (%s)" % (key, shown(e)))
 
 
 def publish(cfg, make_files, message, attempts=3):
@@ -856,7 +891,7 @@ def publish(cfg, make_files, message, attempts=3):
         except GitError as e:
             last = e
             time.sleep(random.uniform(0.05, 0.3))
-    raise Fail("could not push after %d attempts: %s" % (attempts, last))
+    raise Fail("could not push after %d attempts: %s" % (attempts, shown(last)))
 
 
 def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
@@ -976,7 +1011,7 @@ def cmd_init(args):
             print("\nwarning: %s with this signing key is not in the pinned file. Others cannot verify "
                   "your messages until your line is added to the mailbox (see `relevo line`)." % args.me)
     except Fail as e:
-        print("\nwarning: %s" % e)
+        print("\nwarning: %s" % shown(e))
     print("\nRelevo is set up in %s." % cfg.home)
     return 0
 
@@ -1196,7 +1231,7 @@ def main(argv=None):
     try:
         return args.func(args) or 0
     except Fail as e:
-        eprint("relevo: %s" % e)
+        eprint("relevo: %s" % shown(e))
         return 1
     except KeyboardInterrupt:
         return 130

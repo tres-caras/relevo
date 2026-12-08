@@ -62,8 +62,9 @@ The full specification is in [docs/design.md](docs/design.md).
 ## Threat model
 
 **What Relevo protects:** that a message shown in your session really comes from the
-person it names and arrived unchanged, that revoked or unknown keys can't get a message in,
-and that nothing in the mailbox ever runs on your machine.
+person it names and arrived unchanged, that unknown keys can't get a message in, that a
+revoked key stops working from your plugin's next successful check of the mailbox, and that
+nothing in the mailbox ever runs on your machine.
 
 **Against whom:**
 
@@ -84,7 +85,10 @@ and that nothing in the mailbox ever runs on your machine.
    messages, delay them or push them in a different order. Git does not prevent it and
    Relevo can't either. Each receiver remembers the ids it already processed, so the same
    message is not shown twice. If that local record is lost, old messages can show up
-   again until they expire, at most 30 days after they were written.
+   again until they expire, at most 30 days after they were written. Revocations travel
+   through the mailbox too, so a writer can hide one from you until your plugin has seen
+   it once (after that it sticks). When a key is compromised, each person should run
+   `relevo revoke` on their own machine: a local revocation doesn't depend on the mailbox.
 3. **The framing is guidance, not a lock.** What the hook shows is text the model reads.
    The delimiter and the "this is data" note make it much less likely that the model
    treats a message as an order. They don't make it impossible. A permission check that
@@ -111,8 +115,13 @@ and that nothing in the mailbox ever runs on your machine.
    each receiver pins the list and accepts changes themselves.
 9. **Not live, and first session wins.** Delivery is asynchronous: when a session starts
    and at most once a minute after that. If you have several sessions open, the first one
-   that checks shows the message.
-10. **Unaudited.** One small Python file, standard library only, plus `git` and
+   that checks shows the message. A revocation reaches you the same way: until your plugin
+   next fetches the mailbox, it doesn't know about it.
+10. **A writer can slow you down.** There is no cap on how many files or how much history
+    the mailbox holds, and every pending file is verified. Anyone with write access can
+    flood it so the check takes longer than the hook's time limit, which delays delivery
+    for everyone (nothing unverified is shown, but nothing gets through either).
+11. **Unaudited.** One small Python file, standard library only, plus `git` and
     `ssh-keygen`. Read it before you trust it: [plugins/relevo/bin/relevo](plugins/relevo/bin/relevo).
 
 ## Install
@@ -150,6 +159,18 @@ In your terminal (`plugins/relevo/bin/relevo`):
 | `relevo trust` | Shows key changes in the mailbox and lets you accept them. |
 | `relevo revoke <name>` | Revokes a person's keys for everyone, with a signed commit. |
 | `relevo status` / `relevo log` | Setup and the history of accepted, rejected and expired messages. |
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The suite builds a throwaway mailbox with Alice, Bob, Carol and Mallory and covers the
+happy path and the attacks: unsigned messages, unknown keys, a signer pretending to be
+someone else, a key smuggled into `allowed_signers`, revocation (including a force-push
+that tries to undo it), tampering, expiry, `level: act`, fake delimiters, symlinks, merge
+commits, stale clones and a git server that writes hostile error text.
 
 ## Prior art
 
