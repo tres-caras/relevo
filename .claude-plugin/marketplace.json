@@ -7,7 +7,7 @@
       "name": "relevo",
       "source": "./plugins/relevo",
       "description": "Signed, receiver-verified messages between people's Claude Code sessions through a shared git repository.",
-      "version": "0.1.0"
+      "version": "0.1.1"
     }
   ]
 }
