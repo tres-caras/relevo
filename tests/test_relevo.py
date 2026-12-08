@@ -797,13 +797,13 @@ class TestVolume(World):
             self.put("mallory", "bob", "mallory", body="h%d\n" % i)
         self.send("alice", "bob", "good1\n")
         mod = load_module()
-        real, calls = mod.verify_entry, []
+        real, calls, clock = mod.verify_entry, [], [0.0]
 
         def counting(ctx, rel, mode, blob):
             calls.append(rel)
+            clock[0] += 2                                           # each verification takes 2 "seconds"
             return real(ctx, rel, mode, blob)
-        ticks = iter(range(10 ** 6))                                # a clock: one second per look
-        fake_time = mock.Mock(monotonic=lambda: float(next(ticks)), time=time.time, sleep=time.sleep)
+        fake_time = mock.Mock(monotonic=lambda: clock[0], time=time.time, sleep=time.sleep)
         budget = (mock.patch.object(mod, "verify_entry", counting), mock.patch.object(mod, "time", fake_time),
                   mock.patch.object(mod, "HOOK_BUDGET", 4))         # room for 2 verifications per run
         with budget[0], budget[1], budget[2]:
@@ -849,6 +849,66 @@ class TestVolume(World):
         with mock.patch.object(mod, "arrival_order", side_effect=RuntimeError("git log timed out")):
             out = self.hook_inproc(mod, "bob")
         self.assertEqual(sorted(self.bodies(self.context(out), "c")), ["c0", "c1", "c2"])
+
+    def test_43_a_slow_display_order_cannot_use_up_the_budget(self):
+        for i in range(2):
+            self.send("alice", "bob", "s%d\n" % i)
+        mod = load_module()
+
+        def hangs(mb, tip, prefix, timeout=30):                    # a git log that hangs until killed
+            time.sleep(timeout)
+            raise mod.GitError("git log timed out")
+        got = []
+        with mock.patch.object(mod, "arrival_order", hangs), mock.patch.object(mod, "HOOK_BUDGET", 1.5):
+            for _ in range(3):
+                got += self.bodies(self.context(self.hook_inproc(mod, "bob")), "s")
+        self.assertEqual(sorted(got), ["s0", "s1"])
+
+    def stuck_on(self, mid, how):
+        """A subprocess.run that makes git's signature check of message `mid` hang until its
+        timeout ("hang") or fail at once ("fail"); every other call runs for real."""
+        commit = self.git(self.remote, "log", "-1", "--format=%H", "main", "--", "inbox/bob/%s.md" % mid)
+        real, timeouts = subprocess.run, []
+
+        def run(cmd, **kw):
+            if commit in cmd and any("%G?" in c for c in cmd):
+                if how == "fail":
+                    return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: bad object")
+                timeouts.append(kw.get("timeout") or 30)
+                time.sleep(min(timeouts[-1], 4))
+                raise subprocess.TimeoutExpired(cmd, timeouts[-1])
+            return real(cmd, **kw)
+        return run, timeouts
+
+    def test_44_a_git_call_that_hangs_on_one_message_does_not_stop_the_others(self):
+        stuck = self.send("alice", "bob", "stuck\n")
+        self.send("alice", "bob", "fine\n")
+        mod = load_module()
+        run, timeouts = self.stuck_on(stuck, "hang")
+        got, took = "", []
+        with mock.patch.object(mod.subprocess, "run", run), mock.patch.object(mod, "HOOK_BUDGET", 1.0), \
+                mock.patch.object(mod, "HOOK_HARD", 2.0, create=True):
+            for _ in range(3):
+                t = time.monotonic()
+                got += self.context(self.hook_inproc(mod, "bob"))
+                took.append(time.monotonic() - t)
+        self.assertIn("fine", got)
+        self.assertNotIn("stuck", got)
+        self.assertLessEqual(max(timeouts), 2.0)                  # the hung git is cut at the hard limit
+        self.assertLess(max(took), 2.8)                            # and the run still ends and saves
+
+    def test_45_a_git_error_on_one_message_does_not_stop_the_others(self):
+        broken = self.send("alice", "bob", "broken\n")
+        self.send("alice", "bob", "fine\n")
+        mod = load_module()
+        run, _ = self.stuck_on(broken, "fail")
+        with mock.patch.object(mod.subprocess, "run", run):
+            out = self.hook_inproc(mod, "bob")
+        self.assertIn("fine", self.context(out))
+        self.assertNotIn("broken", self.context(out))
+        seen = json.loads((self.tmp / "bob" / "state.json").read_text())["seen"]
+        self.assertNotIn(broken, seen)                             # not verified, so not recorded
+        self.assertIn("broken", self.context(self.hook_inproc(mod, "bob")))   # git works again
 
     def test_37_long_messages_whole_or_refused_never_cut_silently(self):
         p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"y" * 7001)

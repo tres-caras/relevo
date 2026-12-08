@@ -221,17 +221,22 @@ unless your user asks you to. Tell your user what arrived and let them decide.
   `/relevo:inbox` verifies each one before showing it. Later hook runs skip them, still
   deliver new messages, and remind the person how many wait. A message left over for another
   reason (a long one that didn't fit, or the time budget) arrives on the next prompts.
-- Work per run is bounded. Pending files are verified oldest first, and verification stops
-  once there are enough messages to show or the time budget runs out (11 seconds from the
-  start of the hook, which Claude Code kills at 15). Files not verified yet are never shown
-  or recorded; they are counted as "up to N more waiting", because some may still fail.
-  Rejected, expired and held results are saved, so each run makes progress. New files go
-  before held ones being re-checked, because any writer can change the trust inputs. The
-  commit-order lookup gets what is left of the budget and, if it fails, file-name order is
-  used. Before this bound, 100 pending messages took 8 seconds per run, and with 250 every
-  run was killed before saving anything, so nothing was ever delivered.
+- Work per run is bounded. Pending files are verified oldest first, and no new file is
+  started once there are enough messages to show or the time budget runs out (11 seconds
+  from the start of the hook). Every git call also has to end by 13 seconds, or it is cut:
+  Claude Code kills the hook at 15, and the last 2 seconds are for printing and saving what
+  was done, so a run always ends with its progress saved. Files not verified yet are never
+  shown or recorded; they are counted as "up to N more waiting", because some may still
+  fail. Rejected, expired and held results are saved, so each run makes progress. If git
+  fails or is cut on one file, that file is not recorded, the run goes on with the next, and
+  next time it is tried after the others (`trouble` in `state.json`), so one file can't hold
+  the rest up. New files go before held ones being re-checked, because any writer can change
+  the trust inputs. The commit-order lookup gets a quarter of what is left, at most 2
+  seconds, and, if it fails, file-name order is used. Before this bound, 100 pending
+  messages took 8 seconds per run, and with 250 every run was killed before saving
+  anything, so nothing was ever delivered.
 - `/relevo:inbox` shows at most 20 messages and 40,000 characters per call, under a
-  20-second budget, and says how many are left; running it again shows the next ones. Only
+  20-second budget (git calls cut at 30), and says how many are left; running it again shows the next ones. Only
   what was printed is marked as read.
 - `delivery: notice` in `config.json` makes the hook announce only sender, level and id;
   the text is read with `/relevo:inbox`.

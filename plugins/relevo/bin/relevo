@@ -38,10 +38,13 @@ MAX_TTL = 30 * 86400
 CLOCK_SKEW = 300
 HOOK_MAX_MESSAGES = 5
 HOOK_MAX_CHARS = 8000          # all message blocks together; the hook output cap is 10,000
-HOOK_BUDGET = 11.0             # seconds from hook start to stop verifying; Claude Code kills it at 15
+HOOK_BUDGET = 11.0             # seconds from hook start to stop starting new verifications
+HOOK_HARD = 13.0               # ...and to cut any git call still running: Claude Code kills the hook
+                               # at 15, and the last 2 are for printing and saving what was done
 INBOX_MAX_MESSAGES = 20        # per /relevo:inbox call; run it again for the next ones
 INBOX_MAX_CHARS = 40000
 INBOX_BUDGET = 20.0
+INBOX_HARD = 30.0
 BODY_CAP = 7000                # characters per message, so one block always fits the hook budget.
                                # `send` refuses longer bodies; a longer one from another sender is cut.
 ALLOWED_PATH = ".relevo/allowed_signers"
@@ -56,6 +59,7 @@ GIT_BASE = [
     "-c", "protocol.ext.allow=never",
 ]
 BATCH = True   # non-interactive: never let ssh prompt (init/trust/revoke turn this off)
+GIT_DEADLINE = None   # time.monotonic() by which every git call must end (set by hook and inbox)
 
 # Reading and verifying the mailbox never uses git config from the user or the environment.
 # A project's Claude Code settings can set environment variables for hooks, and git reads
@@ -182,6 +186,8 @@ def run_git(args, git_dir=None, cfg=(), input=None, timeout=30, env_extra=None,
     if env_extra:
         env.update(env_extra)
     kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
+    if GIT_DEADLINE is not None:
+        timeout = min(timeout, max(0.1, GIT_DEADLINE - time.monotonic()))
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=timeout, env=env, **kw)
@@ -683,18 +689,22 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
             else:
                 continue
         candidates.append((recheck, name, mode, otype, blob, key))
+    trouble = [k for k in state.get("trouble", []) if k in res.present]
     if only is None and len(candidates) > 1:
         # Display order. Best effort and bounded: on any failure, file-name order.
         order = {}
         t = time.monotonic()
         if deadline is None or t < deadline:
             try:
-                order = arrival_order(mb, tip, prefix, timeout=30 if deadline is None else max(0.5, deadline - t))
+                # A small share of what is left: a slow log must not use up the budget.
+                order = arrival_order(mb, tip, prefix,
+                                      timeout=30 if deadline is None else min(2.0, max(0.2, (deadline - t) / 4)))
             except Exception:
                 order = {}
         # New files first, held ones being re-checked last: any writer can change the trust
         # inputs, and a pile of held files must not use up the budget ahead of real messages.
-        candidates.sort(key=lambda c: (c[0], order.get(c[1], len(order)), c[1]))
+        # Files git failed on last time go after the others, so one can't hold them up.
+        candidates.sort(key=lambda c: (c[0], c[5] in trouble, order.get(c[1], len(order)), c[1]))
     for recheck, name, mode, otype, blob, key in candidates:
         rel = name[len(prefix):]
         if (limit is not None and len(res.accepted) >= limit) or \
@@ -710,7 +720,21 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
             if otype != "blob":
                 raise Reject("not a regular file (%s)" % otype)
             msg = verify_entry(ctx, rel, mode, blob)
+        except GitError:
+            # git failed, or ran out of time, on this file: not verified, so not recorded.
+            # It is tried again next time, after the others.
+            if key not in trouble:
+                trouble.append(key)
+            if recheck:
+                rec = state["seen"][key]
+                res.held.append((key, rec.get("reason", HELD_REASON), rec.get("sender", "unknown")))
+            else:
+                res.unchecked += 1
+                res.unchecked_keys.append(key)
+            continue
         except Reject as r:
+            if key in trouble:
+                trouble.remove(key)
             if r.hold:
                 record(state, key, "held", r.sender, r.reason, now, trust=trust)
                 res.held.append((key, r.reason, r.sender))
@@ -718,11 +742,14 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
                 record(state, key, "rejected", r.sender, r.reason, now)
                 res.rejected.append((key, r.reason, r.sender))
             continue
+        if key in trouble:
+            trouble.remove(key)
         if msg["expired"]:
             record(state, key, "expired", msg["signer"], "expired %s" % msg["expires"], now)
             res.expired.append((key, msg["from"]))
             continue
         res.accepted.append(msg)
+    state["trouble"] = trouble
     return res
 
 
@@ -800,7 +827,9 @@ def summarize_senders(msgs):
 # ------------------------------------------------------------------------- the hook
 
 def cmd_hook(args):
+    global GIT_DEADLINE
     start = time.monotonic()
+    GIT_DEADLINE = start + HOOK_HARD
     event = "SessionStart"
     try:
         try:
@@ -819,6 +848,8 @@ def cmd_hook(args):
             emit(event, None, "Relevo: internal error (%s); nothing delivered." % type(e).__name__)
         except Exception:
             pass
+    finally:
+        GIT_DEADLINE = None
     return 0
 
 
@@ -927,9 +958,7 @@ def history_note(cfg, state, tip):
     notes = []
     last = state.get("last_tip")
     if last and last != tip:
-        rc = subprocess.run(["git", "--git-dir", str(cfg.mailbox), "merge-base", "--is-ancestor", last, tip],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-        if rc.returncode != 0:
+        if run_git(["merge-base", "--is-ancestor", last, tip], git_dir=cfg.mailbox, check=False) is None:
             notes.append("the mailbox history was rewritten (force-push?)")
     state["last_tip"] = tip
     return notes
@@ -939,6 +968,9 @@ def history_note(cfg, state, tip):
 
 def cmd_inbox(args):
     """Always exits 0: it runs from a skill, where a failing command would abort the skill."""
+    global GIT_DEADLINE
+    start = time.monotonic()
+    GIT_DEADLINE = start + INBOX_HARD
     try:
         cfg = Cfg().load()
         lock = Lock(cfg)
@@ -954,7 +986,7 @@ def cmd_inbox(args):
             state["last_attempt"] = state["last_fetch"] = now
             notes = history_note(cfg, state, tip)
             res = check_mailbox(cfg, state, tip, now, limit=INBOX_MAX_MESSAGES,
-                                deadline=time.monotonic() + INBOX_BUDGET)
+                                deadline=start + INBOX_BUDGET)
             if res.blocked:
                 save_state(cfg, state)
                 return say_inbox(args, "Relevo: %s" % res.blocked)
@@ -1010,6 +1042,8 @@ def cmd_inbox(args):
             lock.release()
     except Exception as e:
         say_inbox(args, "Relevo could not check the mailbox (%s)." % (str(e) if isinstance(e, Fail) else type(e).__name__))
+    finally:
+        GIT_DEADLINE = None
     return 0
 
 
@@ -1329,6 +1363,9 @@ def cmd_show(args):
                 print("That message has expired and is not shown.")
             elif res.rejected:
                 print("That message no longer passes verification (%s); not shown." % res.rejected[0][1])
+            elif res.unchecked:
+                print("Relevo could not verify that message right now (git failed or took too long); "
+                      "nothing shown. Try again.")
             else:
                 print("not found")
         finally:
