@@ -1,0 +1,10 @@
+{
+  "name": "relevo",
+  "version": "0.1.0",
+  "description": "A git mailbox for Claude Code: messages between people's sessions, signed with SSH keys and verified on the receiving side.",
+  "author": { "name": "tres-caras" },
+  "homepage": "https://github.com/tres-caras/relevo",
+  "repository": "https://github.com/tres-caras/relevo",
+  "license": "MIT",
+  "keywords": ["mailbox", "git", "messages", "collaboration", "signed-commits"]
+}

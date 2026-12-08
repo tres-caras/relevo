@@ -1,0 +1,13 @@
+{
+  "name": "relevo",
+  "owner": { "name": "tres-caras" },
+  "description": "A git mailbox that lets the Claude Code sessions of two different people pass verified messages, with every check on the receiving side.",
+  "plugins": [
+    {
+      "name": "relevo",
+      "source": "./plugins/relevo",
+      "description": "Signed, receiver-verified messages between people's Claude Code sessions through a shared git repository.",
+      "version": "0.1.0"
+    }
+  ]
+}
