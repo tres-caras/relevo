@@ -9,6 +9,9 @@ The user wants to send a message through Relevo. Their arguments: `$ARGUMENTS`
 1. Work out the recipient, the level and the text.
    - The recipient is the first word. The level is `notify` (default) or `suggest`. Never use any other level.
    - If the user asked you to write the message, draft it. Keep it short and plain.
+   - The text can be at most 7,000 characters. If it is longer, ask the user whether to shorten it,
+     split it into several messages, or put the long part somewhere they both can read (a branch,
+     a document) and send where it is.
 2. Never include secrets, credentials, `.env` contents, tokens, or anything the user did not mean to share.
 3. Show the user the exact recipient, level and text.
 4. Send it with ONE Bash call, with the text on stdin:

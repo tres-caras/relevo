@@ -74,7 +74,9 @@ Body text, UTF-8, free form.
 - `id`: `^\d{8}T\d{6}Z-[0-9a-f]{16}$`; the file name is `<id>.md`.
 - `created`, `expires`: `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$` (UTC).
 - `level`: `notify` or `suggest`.
-- The whole file is at most 16384 bytes.
+- The whole file is at most 16384 bytes, and the body at most 7000 characters. `relevo send`
+  refuses a longer body, so what is sent arrives whole. A longer body written by another
+  client is cut at 7000 characters when shown, with a line saying so.
 
 ## Local state (receiver and sender)
 
@@ -147,8 +149,10 @@ content. Only fixed reasons and regex-validated values are ever printed outside 
 delimited frame; a badly named file shows as "(badly named file)", never by its name.
 
 **Held messages.** When the only problem is that the signing key is not trusted yet, the
-message is held: never shown, re-checked on every run, and mentioned only when the number
-of held messages changes. This keeps a new colleague's first messages from being lost
+message is held: never shown, and mentioned only when the number of held messages changes.
+It is checked again only when what it depends on changes (the effective signers or the
+revocation list; `state.json` keeps a digest of both with each held record), so a pile of
+held messages can't use up every run's time budget. This keeps a new colleague's first messages from being lost
 because the receiver hadn't run `relevo trust` yet. Once the receiver trusts that key,
 the held messages are delivered: the key is now trusted, so they are authentic.
 
@@ -191,8 +195,24 @@ unless your user asks you to. Tell your user what arrived and let them decide.
   (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069), zero-width characters
   (U+200B–U+200D, U+2060, U+FEFF), line and paragraph separators (U+2028, U+2029) and
   Unicode tag characters (U+E0000–U+E007F, a known channel for invisible text) are removed.
-- At most 5 messages and 8000 characters per hook run (the hook output cap is 10,000).
-  Messages that do not fit stay unseen and the output says how many are left.
+- Messages are shown in the order their commits were made (oldest first), so two sent in
+  the same second keep their order. This is display order only: a writer can still reorder
+  history.
+- At most 5 messages and 8000 characters per hook run (the hook output cap is 10,000), so a
+  message near the 7000-character limit arrives alone. Messages that do not fit stay unseen,
+  and both the model and the person are told how many are left.
+- Work per run is bounded. Pending files are verified oldest first, and verification stops
+  once there are enough messages to show or the time budget runs out (11 seconds from the
+  start of the hook, which Claude Code kills at 15). Files not verified yet are never shown
+  or recorded; they are counted as "up to N more waiting", because some may still fail.
+  Rejected, expired and held results are saved, so each run makes progress. New files go
+  before held ones being re-checked, because any writer can change the trust inputs. The
+  commit-order lookup gets what is left of the budget and, if it fails, file-name order is
+  used. Before this bound, 100 pending messages took 8 seconds per run, and with 250 every
+  run was killed before saving anything, so nothing was ever delivered.
+- `/relevo:inbox` shows at most 20 messages and 40,000 characters per call, under a
+  20-second budget, and says how many are left; running it again shows the next ones. Only
+  what was printed is marked as read.
 - `delivery: notice` in `config.json` makes the hook announce only sender, level and id;
   the text is read with `/relevo:inbox`.
 - The person also sees a one-line `systemMessage`: who wrote, and how many were rejected.
@@ -202,7 +222,8 @@ unless your user asks you to. Tell your user what arrived and let them decide.
 - `SessionStart` (startup, resume, clear, compact) and `UserPromptSubmit` run
   `relevo hook`. `UserPromptSubmit` fetches at most once every `poll_seconds` (default 60).
   Between fetches it only delivers messages left over from the last run (over the
-  5-message cap), and only if that last fetch succeeded.
+  5-message cap), and only if that last fetch succeeded. A backlog therefore drains 5 per
+  prompt, or 20 per `/relevo:inbox`.
 - `relevo hook` always exits 0, takes the lock without waiting (if another session holds
   it, it skips), and uses an 8-second fetch timeout.
 - `PreToolUse` on `Bash` runs `relevo guard`: a command that runs `relevo send`, `init`,

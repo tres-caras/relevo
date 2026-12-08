@@ -624,5 +624,140 @@ class TestGuardAndSending(World):
         self.assertIn("no new messages", self.cli("bob", "inbox").stdout)
 
 
+def load_module():
+    spec = importlib.util.spec_from_loader("relevo_mod", importlib.machinery.SourceFileLoader("relevo_mod", CLI))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestVolume(World):
+    """Many messages at once: bounded work per run, arrival order, paging."""
+
+    def hook_inproc(self, mod, person, event=HOOK_START):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(person), clear=True), \
+                mock.patch("sys.stdin", io.StringIO(event)), contextlib.redirect_stdout(out):
+            self.assertEqual(mod.cmd_hook(None), 0)
+        text = out.getvalue()
+        self.assertNotIn("internal error", text)
+        return json.loads(text) if text.strip() else None
+
+    def bodies(self, text, prefix):
+        return re.findall(r"^(%s\d+)$" % prefix, text, re.M)
+
+    def test_32_five_per_prompt_in_the_order_they_were_sent(self):
+        for i in range(12):   # many share a second, so their ids alone would sort at random
+            self.send("alice", "bob", "m%d\n" % i)
+        out = self.hook("bob")
+        self.assertEqual(self.bodies(self.context(out), "m"), ["m0", "m1", "m2", "m3", "m4"])
+        self.assertIn("5 new messages from alice (5 notify)", out["systemMessage"])
+        self.assertIn("7 more messages waiting", out["systemMessage"])
+        self.assertTrue(self.context(out).startswith("Relevo: 5 new messages,"))
+        out = self.hook("bob", HOOK_PROMPT)                       # throttled: served from the last fetch
+        self.assertEqual(self.bodies(self.context(out), "m"), ["m5", "m6", "m7", "m8", "m9"])
+        self.assertIn("2 more messages waiting", out["systemMessage"])
+        out = self.hook("bob", HOOK_PROMPT)
+        self.assertEqual(self.bodies(self.context(out), "m"), ["m10", "m11"])
+        self.assertNotIn("waiting", out["systemMessage"])
+        self.assertIsNone(self.hook("bob", HOOK_PROMPT))
+        self.assertIsNone(self.hook("bob"))
+
+    def test_33_inbox_reads_twenty_at_a_time(self):
+        for i in range(23):
+            self.send("alice", "bob", "n%d\n" % i)
+        first = json.loads(self.cli("bob", "inbox", "--json").stdout)
+        self.assertEqual([m["body"].strip() for m in first["messages"]], ["n%d" % i for i in range(20)])
+        self.assertEqual(first["more"], 3)
+        second = self.cli("bob", "inbox").stdout
+        self.assertEqual(self.bodies(second, "n"), ["n20", "n21", "n22"])
+        self.assertNotIn("waiting", second)
+        self.assertIn("no new messages", self.cli("bob", "inbox").stdout)
+
+    def test_34_time_budget_stops_verification_but_keeps_progress(self):
+        ids = [self.send("alice", "bob", "b%d\n" % i) for i in range(3)]
+        mod = load_module()
+        with mock.patch.object(mod, "HOOK_BUDGET", 0):
+            out = self.hook_inproc(mod, "bob")
+        self.assertEqual(self.context(out), "")
+        self.assertIn("up to 3 more messages waiting", out["systemMessage"])
+        seen = json.loads((self.tmp / "bob" / "state.json").read_text())["seen"]
+        for i in ids:
+            self.assertNotIn(i, seen)                              # never recorded unverified
+        self.assertEqual(self.bodies(self.context(self.hook("bob")), "b"), ["b0", "b1", "b2"])
+
+    def test_35_a_flood_of_held_messages_cannot_block_delivery(self):
+        for i in range(4):                                         # sent first, so they sort first
+            self.put("mallory", "bob", "mallory", body="h%d\n" % i)
+        self.send("alice", "bob", "good1\n")
+        mod = load_module()
+        real, calls = mod.verify_entry, []
+
+        def counting(ctx, rel, mode, blob):
+            calls.append(rel)
+            return real(ctx, rel, mode, blob)
+        ticks = iter(range(10 ** 6))                                # a clock: one second per look
+        fake_time = mock.Mock(monotonic=lambda: float(next(ticks)), time=time.time, sleep=time.sleep)
+        budget = (mock.patch.object(mod, "verify_entry", counting), mock.patch.object(mod, "time", fake_time),
+                  mock.patch.object(mod, "HOOK_BUDGET", 4))         # room for 2 verifications per run
+        with budget[0], budget[1], budget[2]:
+            out1 = self.hook_inproc(mod, "bob")
+            out2 = self.hook_inproc(mod, "bob")
+            out3 = self.hook_inproc(mod, "bob")
+        self.assertIn("2 held", out1["systemMessage"])
+        self.assertIn("up to 3 more messages waiting", out1["systemMessage"])
+        self.assertIn("4 held", out2["systemMessage"])
+        self.assertIn("good1", self.context(out3))
+        self.assertEqual(len(calls), 5)                            # each held message verified once
+        # Any writer can change the trust inputs (here, an unsigned commit drops carol). Held
+        # messages are then checked again, but after new ones, so a real message still arrives.
+        cur = self.git(self.remote, "show", "main:.relevo/allowed_signers")
+        kept = "".join(l + "\n" for l in cur.splitlines() if not l.startswith("carol "))
+        self.forge({".relevo/allowed_signers": ("100644", kept.encode())}, msg="carol leaves")
+        self.send("alice", "bob", "good2\n")
+        del calls[:]
+        budget = (mock.patch.object(mod, "verify_entry", counting), mock.patch.object(mod, "time", fake_time),
+                  mock.patch.object(mod, "HOOK_BUDGET", 4))
+        with budget[0], budget[1], budget[2]:
+            out4 = self.hook_inproc(mod, "bob")
+        self.assertIn("good2", self.context(out4))
+        self.assertEqual(len(calls), 2)                            # good2, then one held re-check
+        self.assertNotIn("held", out4["systemMessage"])            # still 4 held: no nagging
+        self.assertNotIn("waiting", out4["systemMessage"])
+        del calls[:]
+        with mock.patch.object(mod, "verify_entry", counting):
+            self.assertIsNone(self.hook_inproc(mod, "bob"))        # the other three, still held
+        self.assertEqual(len(calls), 3)
+
+    def test_36_sender_summary_groups_levels(self):
+        mod = load_module()
+        msgs = [{"from": "alice", "level": "notify"}] * 3 + [{"from": "alice", "level": "suggest"},
+                                                             {"from": "carol", "level": "suggest"}]
+        self.assertEqual(mod.summarize_senders(msgs), "alice (3 notify, 1 suggest), carol (suggest)")
+        self.assertEqual(mod.summarize_senders(msgs[:1]), "alice (notify)")
+
+    def test_38_display_order_failure_does_not_block_delivery(self):
+        for i in range(3):
+            self.send("alice", "bob", "c%d\n" % i)
+        mod = load_module()
+        with mock.patch.object(mod, "arrival_order", side_effect=RuntimeError("git log timed out")):
+            out = self.hook_inproc(mod, "bob")
+        self.assertEqual(sorted(self.bodies(self.context(out), "c")), ["c0", "c1", "c2"])
+
+    def test_37_long_messages_whole_or_refused_never_cut_silently(self):
+        p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"y" * 7001)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("7001 characters; the limit is 7000", p.stderr)
+        self.send("alice", "bob", "x" * 6999 + "Z\n")              # exactly at the limit: arrives whole
+        ctx = self.context(self.hook("bob"))
+        self.assertIn("x" * 6999 + "Z\n</relevo-message-", ctx)
+        self.assertNotIn("truncated", ctx)
+        # Another client (or a hostile one) can still write a longer file: it is cut, and says so.
+        self.put("alice", "bob", "alice", body="w" * 12000 + "END\n")
+        ctx = self.context(self.hook("bob"))
+        self.assertIn("[truncated by Relevo: longer than 7000 characters]", ctx)
+        self.assertNotIn("END", ctx)
+
+
 if __name__ == "__main__":
     unittest.main()

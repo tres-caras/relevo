@@ -40,7 +40,7 @@ the person who receives:
 ```
 
 1. Each message is one file, `inbox/<recipient>/<id>.md`, with a small header (`from`, `to`,
-   `id`, `created`, `expires`, `level`) and a text body.
+   `id`, `created`, `expires`, `level`) and a text body of up to 7,000 characters.
 2. The sender adds it in a commit signed with their SSH key and pushes. Sending takes data
    off the machine, so `/relevo:send` can only be started by the person (Claude can't
    invoke it on its own), and the plugin asks Claude Code to prompt you before the push
@@ -121,6 +121,8 @@ nothing in the mailbox ever runs on your machine.
    and at most once a minute after that. If you have several sessions open, the first one
    that checks shows the message, and that includes headless, scheduled and background
    sessions where nobody is reading. `relevo show <id>` prints a delivered message again.
+   A session gets at most 5 messages at a time (one, if it is long); the rest wait for
+   your next prompts, or `/relevo:inbox` shows them 20 at a time.
    If you run many unattended sessions, `relevo set delivery notice` makes the hook announce
    only who wrote; the text then waits for `/relevo:inbox`. A revocation reaches you the
    same way as messages: until your plugin next fetches the mailbox, it doesn't know about
@@ -130,9 +132,10 @@ nothing in the mailbox ever runs on your machine.
     merges in the other's history, a message to a person with the same name there can be
     shown in the wrong place until it expires.
 11. **A writer can slow you down.** There is no cap on how many files or how much history
-    the mailbox holds, and every pending file is verified. Anyone with write access can
-    flood it so the check takes longer than the hook's time limit, which delays delivery
-    for everyone (nothing unverified is shown, but nothing gets through either).
+    the mailbox holds. Each check verifies pending files oldest first, within a time
+    budget, and remembers what it found, so a flood of junk is worked through over several
+    checks instead of blocking delivery. But anyone with write access can still bury real
+    messages under it and delay them. Nothing unverified is ever shown.
 12. **Unaudited.** One small Python file, standard library only, plus `git` and
     `ssh-keygen`. Read it before you trust it: [plugins/relevo/bin/relevo](plugins/relevo/bin/relevo).
 
@@ -184,7 +187,8 @@ The suite builds a throwaway mailbox with Alice, Bob, Carol and Mallory and cove
 happy path and the attacks: unsigned messages, unknown keys, a signer pretending to be
 someone else, a key smuggled into `allowed_signers`, revocation (including a force-push
 that tries to undo it), tampering, expiry, `level: act`, fake delimiters, symlinks, merge
-commits, stale clones and a git server that writes hostile error text.
+commits, stale clones, a git server that writes hostile error text, floods of pending
+or held messages, and long messages.
 
 ## Prior art
 
