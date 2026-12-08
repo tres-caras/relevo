@@ -274,7 +274,13 @@ unless your user asks you to. Tell your user what arrived and let them decide.
   marked 70 as read without the person seeing them, and summarized them with `grep`. The
   match also covers wrappers named like the tool (`relevo-bob`). The skill's own `!`
   command does not go through `PreToolUse` (tested on Claude Code 2.1.235), so
-  `/relevo:inbox` itself doesn't prompt.
+  `/relevo:inbox` itself doesn't prompt. The skill's `allowed-tools` pre-approves that
+  command, but it does not let Claude's own Bash call through: the guard's `ask` wins over
+  an allow rule for the same command. Tested with `claude -p` on 2.1.235: asked to run the
+  byte-exact command after `/relevo:inbox`, and again with it in `--allowedTools`, Claude's
+  Bash call was refused and nothing more was marked read; without the plugin, the same
+  allow rule let it run. (With `-p` an `ask` becomes a refusal; in an interactive session
+  it should be a prompt, which was not tested.)
 - `/relevo:inbox` is a skill with `disable-model-invocation: true` that runs
   `relevo inbox` through a `!` command. Claude Code checks that command against Bash
   permissions, so the skill pre-approves exactly that one command in `allowed-tools`: only
