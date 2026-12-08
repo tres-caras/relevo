@@ -123,7 +123,9 @@ nothing in the mailbox ever runs on your machine.
    sessions where nobody is reading. `relevo show <id>` prints a delivered message again.
    A session gets at most 5 messages at a time (one, if it is long). When more are waiting,
    it shows the 5 oldest and says how many are left; `/relevo:inbox` shows them 20 at a
-   time.
+   time. If Claude tries to read the mailbox on its own (`relevo inbox` in its Bash tool),
+   the plugin's guard asks you first. Like the other guard checks, it matches text: a
+   speed bump, not a wall.
    If you run many unattended sessions, `relevo set delivery notice` makes the hook announce
    only who wrote; the text then waits for `/relevo:inbox`. A revocation reaches you the
    same way as messages: until your plugin next fetches the mailbox, it doesn't know about

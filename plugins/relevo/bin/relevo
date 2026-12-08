@@ -1359,7 +1359,8 @@ def cmd_log(args):
 
 # ---------------------------------------------------------------------------- guard
 
-SUBCMD = re.compile(r"""(?<![\w-])relevo["']?\s+["']?(send|init|trust|revoke|set)["']?(?![\w-])""")
+# `relevo`, a path ending in it, or a wrapper named like it (relevo-bob), then the subcommand.
+SUBCMD = re.compile(r"""(?<![\w-])relevo[\w.-]*["']?\s+["']?(send|init|trust|revoke|set|inbox|show)["']?(?![\w-])""")
 
 
 def strip_send_heredoc(cmd):
@@ -1391,6 +1392,11 @@ def cmd_guard(args):
             decision, why = "ask", "relevo init/trust/revoke/set are meant to be run by you in a terminal."
         elif "send" in kinds:
             decision, why = "ask", "This will send a message to another person through the Relevo mailbox."
+        elif kinds & {"inbox", "show"}:
+            # Reading marks messages as read: the person decides when, and sees them 20 at a
+            # time with /relevo:inbox, instead of Claude draining the mailbox on its own.
+            decision, why = "ask", ("This reads your Relevo mailbox and marks the messages as read. "
+                                    "To read them yourself, use /relevo:inbox.")
         else:
             return 0
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",

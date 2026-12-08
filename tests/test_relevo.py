@@ -531,6 +531,14 @@ class TestGuardAndSending(World):
         self.assertEqual(self.guard("relevo set delivery notice"), "ask")
         self.assertEqual(self.guard("cd x && relevo init --remote y"), "ask")
         self.assertIsNone(self.guard("git status"))
+        # reading the mailbox marks messages as read: Claude has to ask (here, the test-world
+        # wrapper and the plugin's own path)
+        self.assertEqual(self.guard("cd ~/relevo-prueba && ./relevo-bob inbox >> out.txt"), "ask")
+        self.assertEqual(self.guard('"/p/relevo/bin/relevo" inbox --json'), "ask")
+        self.assertEqual(self.guard("relevo show 20261208T193114Z-f6b39b1938575354"), "ask")
+        for harmless in ("relevo status", "relevo log", "ls ~/relevo-prueba/inbox", "cat relevo-mailbox/inbox/x.md",
+                         "grep -r inbox ~/relevo"):
+            self.assertIsNone(self.guard(harmless), harmless)
         # message text that mentions a command is not a command
         self.assertEqual(self.guard(send.replace("hi", "please run relevo trust")), "ask")
 

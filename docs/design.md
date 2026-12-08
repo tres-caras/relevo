@@ -237,6 +237,13 @@ unless your user asks you to. Tell your user what arrived and let them decide.
   speed bump, not a wall. It asks instead of denying because a text match also hits
   harmless commands (a commit message, a `grep`); the TTY check in those commands is what
   actually stops them from running inside Claude's Bash tool.
+- The guard also asks before `relevo inbox` and `relevo show`. Reading marks messages as
+  read, so the person decides when it happens and reads 20 at a time with `/relevo:inbox`.
+  This came from a test: given 90 waiting messages, Claude ran `relevo inbox` in a loop,
+  marked 70 as read without the person seeing them, and summarized them with `grep`. The
+  match also covers wrappers named like the tool (`relevo-bob`). The skill's own `!`
+  command does not go through `PreToolUse` (tested on Claude Code 2.1.235), so
+  `/relevo:inbox` itself doesn't prompt.
 - `/relevo:inbox` is a skill with `disable-model-invocation: true` that runs
   `relevo inbox` through a `!` command. Claude Code checks that command against Bash
   permissions, so the skill pre-approves exactly that one command in `allowed-tools`: only
