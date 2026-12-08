@@ -146,7 +146,9 @@ For each path under `inbox/<me>/` at the fetched tip whose id has not been seen:
 The attribution shown is the verified signer, never the frontmatter text alone.
 
 Accepted, rejected and expired ids are recorded in `state.json` so each id is processed
-once. Rejections are reported to the person (count and reason), not to the model as
+once. An accepted message is recorded as read only after its text was written out and
+flushed: if the output does not get out (nobody reads it, or the hook is killed first), the
+message is shown again next time. A repeat is possible; a loss is not. Rejections are reported to the person (count and reason), not to the model as
 content. Only fixed reasons and regex-validated values are ever printed outside the
 delimited frame; a badly named file shows as "(badly named file)", never by its name.
 

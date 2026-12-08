@@ -500,6 +500,27 @@ class TestReviewFixes(World):
         self.assertTrue(any(c.startswith("gpg.ssh.program=/") for c in read_cmd))
         self.assertFalse(any(c.startswith("gpg.ssh.program=") for c in fetch_cmd))
 
+    def run_into_closed_pipe(self, person, args, input=b""):
+        """Run the CLI with its stdout going to a pipe nobody reads (closed read end)."""
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            p = subprocess.run([CLI] + args, input=input, stdout=w, stderr=subprocess.PIPE, env=self.env(person))
+        finally:
+            os.close(w)
+        return p
+
+    def test_42_a_message_counts_as_read_only_once_it_was_printed(self):
+        self.send("alice", "bob", "first try lost\n")
+        self.run_into_closed_pipe("bob", ["hook"], HOOK_START.encode())
+        self.assertIn("first try lost", self.context(self.hook("bob")))
+        self.send("alice", "bob", "inbox try lost\n")
+        self.run_into_closed_pipe("bob", ["inbox"])
+        self.assertIn("inbox try lost", self.cli("bob", "inbox").stdout)
+        self.send("alice", "bob", "json try lost\n")
+        self.run_into_closed_pipe("bob", ["inbox", "--json"])
+        self.assertIn("json try lost", self.cli("bob", "inbox", "--json").stdout)
+
     def _revoked_blocks(self, files):
         self.send("alice", "bob", "must not arrive\n")
         self.forge(files, msg="odd revoked_keys")

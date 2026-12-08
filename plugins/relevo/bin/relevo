@@ -779,6 +779,7 @@ def emit(event, context, message):
         out["systemMessage"] = message[:10000]
     if out:
         print(json.dumps(out))
+        sys.stdout.flush()   # raises here, before anything is recorded, if nobody reads it
 
 
 def summarize_senders(msgs):
@@ -862,11 +863,6 @@ def hook_run(cfg, event, start=None):
                 break
             shown.append(m)
             used += 400 if notice else block_len(m)
-        for m in shown:
-            if notice:
-                record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=False)
-            else:
-                record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=True)
         more = more_waiting(len(pending) - len(shown), res.unchecked)
         # More than HOOK_MAX_MESSAGES waiting: show the oldest ones and leave the rest for
         # /relevo:inbox, instead of adding a batch to every prompt. Only a marker: nothing
@@ -874,15 +870,11 @@ def hook_run(cfg, event, start=None):
         # (Leftovers for other reasons, a long message or the time budget, arrive on the
         # next prompts as before.)
         overflow = len(res.accepted) >= HOOK_MAX_MESSAGES and res.unchecked > 0
-        prev_left = prune_for_inbox(state, res.present)
-        if overflow:
-            state["for_inbox"] = prev_left + [m["id"] for m in pending[len(shown):]] + res.unchecked_keys
-        state["backlog"] = more is not None and not overflow
-        left = len(state.get("for_inbox", []))
-        state["last_tip"] = tip
+        shown_ids = set(m["id"] for m in shown)
+        prev_left = [k for k in prune_for_inbox(state, res.present) if k not in shown_ids]
+        new_left = prev_left + [m["id"] for m in pending[len(shown):]] + res.unchecked_keys if overflow else prev_left
+        left = len(new_left)
         held_changed = len(res.held) != state.get("held_count", 0)
-        state["held_count"] = len(res.held)
-        save_state(cfg, state)
         parts = []
         if shown:
             parts.append("new message from " + summarize_senders(shown) if len(shown) == 1
@@ -907,6 +899,15 @@ def hook_run(cfg, event, start=None):
                 note = more + "; they arrive on your next prompts or with /relevo:inbox." if more else None
             ctx = frame(shown, note, notice) if shown else None
             emit(event, ctx, "Relevo: " + "; ".join(parts) if parts else None)
+        # Recorded only once the output went out: if printing fails (or the hook is killed
+        # before it), the messages are shown again next time instead of being lost.
+        for m in shown:
+            record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=not notice)
+        state["for_inbox"] = new_left
+        state["backlog"] = more is not None and not overflow
+        state["last_tip"] = tip
+        state["held_count"] = len(res.held)
+        save_state(cfg, state)
     finally:
         lock.release()
 
@@ -963,12 +964,7 @@ def cmd_inbox(args):
                     break
                 shown.append(m)
                 used += block_len(m)
-            for m in shown:
-                record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=True)
             more = more_waiting(len(res.accepted) - len(shown), res.unchecked)
-            state["backlog"] = more is not None
-            prune_for_inbox(state, res.present)
-            save_state(cfg, state)
             notes += res.notes
             if args.json:
                 fields = ("from", "to", "level", "id", "created", "expires", "signer")
@@ -977,31 +973,39 @@ def cmd_inbox(args):
                     d = dict((k, m[k]) for k in fields)
                     d["body"] = clean(m["body"])[:BODY_CAP]
                     msgs.append(d)
-                print(json.dumps({
+                out = [json.dumps({
                     "messages": msgs,
                     "rejected": [{"id": show_key(k), "reason": r, "sender": s} for k, r, s in res.rejected],
                     "held": len(res.held),
                     "expired": [k for k, _ in res.expired], "notes": notes,
-                    "more": len(res.accepted) - len(shown) + res.unchecked}))
-                return 0
-            note = more + "; run /relevo:inbox again to read the next ones." if more else None
-            if shown:
-                print(frame(shown, note))
-            elif note:
-                print("Relevo: no message verified in this run's time limit; " + note)
+                    "more": len(res.accepted) - len(shown) + res.unchecked})]
             else:
-                print("Relevo: no new messages.")
-            if res.rejected:
-                print("\nRejected %d message(s) (not shown; details in `relevo log`): %s" % (
-                    len(res.rejected), "; ".join("%s: %s" % (show_key(k), r) for k, r, s in res.rejected[:5])))
-            if res.held:
-                print("Held %d message(s) from keys you have not trusted (not shown; see `relevo status`)." % len(res.held))
+                note = more + "; run /relevo:inbox again to read the next ones." if more else None
+                if shown:
+                    out = [frame(shown, note)]
+                elif note:
+                    out = ["Relevo: no message verified in this run's time limit; " + note]
+                else:
+                    out = ["Relevo: no new messages."]
+                if res.rejected:
+                    out.append("\nRejected %d message(s) (not shown; details in `relevo log`): %s" % (
+                        len(res.rejected), "; ".join("%s: %s" % (show_key(k), r) for k, r, s in res.rejected[:5])))
+                if res.held:
+                    out.append("Held %d message(s) from keys you have not trusted (not shown; see `relevo status`)."
+                               % len(res.held))
+                if res.expired:
+                    out.append("Expired %d message(s) (not shown)." % len(res.expired))
+                out += ["Note: %s." % n for n in notes]
+            print("\n".join(out))
+            sys.stdout.flush()   # raises here, before anything is recorded, if nobody reads it
+            # Recorded only once the output went out (see hook_run).
+            for m in shown:
+                record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=True)
+            state["backlog"] = more is not None
+            prune_for_inbox(state, res.present)
             state["held_count"] = len(res.held)
             save_state(cfg, state)
-            if res.expired:
-                print("Expired %d message(s) (not shown)." % len(res.expired))
-            for n in notes:
-                print("Note: %s." % n)
+            return 0
         finally:
             lock.release()
     except Exception as e:
