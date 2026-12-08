@@ -1,0 +1,536 @@
+# Relevo format v2 and faster delivery
+
+**Status: proposed, not implemented.** Nothing in this file is in the plugin. The code
+follows [design.md](design.md) (v0.1), and the limits in the README are the ones that apply
+today. This is a proposal for review. It was corrected after a review by another agent
+(18 points, table in section 10). The feasibility tests for `wake` are in the appendix.
+
+## Contents
+
+1. Why
+2. Mailbox id
+3. Message file v2
+4. Version rules
+5. Transition
+6. What the receiver remembers
+7. Three receiver settings: content, wake, trigger
+8. Triggers: the prompt, polling, the doorbell
+9. Wake
+10. Review: 18 points and what changed
+11. Extension points
+
+Appendix A. Feasibility on Claude Code 2.1.235 ·
+Appendix B. Sources
+
+## 1. Why
+
+1. Bind each message to one mailbox. That closes README limit 10: today, a writer can replay
+   a message signed for another mailbox.
+2. Make authenticity depend on the file and its signature, not on git history, so the
+   transport can be swapped later.
+3. Stop looking for the one commit that added each file. That lookup is the slow part of
+   every check.
+4. Let an idle session learn that something arrived, without a server and without putting
+   another person's text in a turn nobody started.
+
+## 2. Mailbox id
+
+A new mailbox gets `.relevo/mailbox`:
+
+```
+relevo-mailbox: 2
+id: <32 lowercase hex characters, from 16 random bytes>
+format: 1
+```
+
+`format` is the message format senders must use (section 5).
+
+**Pinning.** Each receiver pins `id` in its own `config.json` (`mailbox_id`), in the same
+terminal step that pins the signers:
+
+- `relevo init --mailbox-id <id>` takes the id the person got from their team through
+  another channel, the same way they check fingerprints. If the repository says
+  something else, `init` refuses.
+- For an existing v1 mailbox, the file arrives through a reviewed pull request. The person
+  runs `relevo trust`, which shows the remote and the id and asks them to type the id they
+  got through another channel.
+- Without that comparison, the first pin is trust on first use. A writer who copies
+  another mailbox's id before you pin it defeats the separation, so the comparison is part
+  of the rule and the guide says so. Pull request review is a team practice; the receiver
+  can't check that it happened.
+
+**Check.** A message's `mailbox` header is compared with the local pin, never with the
+file in the repository. If the local pin is missing or malformed, no v2 message is
+delivered. v1 delivery is not affected.
+
+**Changing the id.** A different id in the repository is a warning in `relevo status` and
+`relevo trust`; it is never accepted on its own. Changing the pin is a separate command,
+`relevo reset-mailbox-id`, which needs a terminal. It shows the old and new ids and what
+changes, and asks the person to type the new id. Only the id changes:
+
+- revocations stay (they only grow);
+- seen ids, `min_format` and the sender's format floor stay.
+
+`relevo init` keeps refusing to run over an existing setup.
+
+## 3. Message file v2
+
+Paths: `msg/<to>/<id>.md` and its signature `msg/<to>/<id>.sig`. They live in a new top
+folder, so a v0.1 receiver, which reads only `inbox/<me>/`, never sees them and never
+records them as rejected.
+
+```
+relevo: 2
+mailbox: 7f3a0c1e9b2d4a6f8c0e1d3b5a7f9c2e
+from: alice
+to: bob
+id: 20261208T153000Z-1f2e3d4c5b6a7980
+expires: 2026-12-15T15:30:00Z
+created: 2026-12-08T15:30:00Z
+level: suggest
+---
+Body text, UTF-8.
+```
+
+**The envelope is frozen.** Lines 1 to 6 are the envelope, the same in every format version
+from 2 on: `relevo: <n>`, then `mailbox`, `from`, `to`, `id` and `expires`, in that order,
+one per line. A version may add keys only after the envelope. A version that needs a
+different envelope uses a new top folder (`msg3/`), which older clients don't read at all.
+
+**Version 2.** After the envelope come exactly `created` and `level`, in that order, then
+`---`, then the body. The key set is closed: an unknown key makes the message invalid.
+Values, sizes, times and body cleaning are as in v1.
+
+**Signature.** `ssh-keygen -Y sign -n relevo-msg` over the exact bytes of the `.md` file.
+The namespace is fixed forever; the version lives inside the signed bytes.
+
+**Effective signer files.** A receiver builds two files from the same validated list:
+
+- `effective_allowed_signers` with `namespaces="git"`, for commits;
+- `effective_msg_signers` with `namespaces="relevo-msg"`, for v2 files.
+
+Both start from the same entries: in both the pinned list and the mailbox's current list,
+minus revoked keys. A key listed under two principals, in either list, is dropped before
+the two lists are compared, as `parse_signers` does today. Principals are written
+literally (the principal regex allows no patterns). The `namespaces` option in the
+mailbox's own file is checked as today but never copied: the receiver writes the namespace
+for each use itself. Without the second file, every v2 signature would fail against
+today's `namespaces="git"` lines.
+
+**Verification**, for each `msg/<me>/<name>.md` not decided yet:
+
+1. Both the `.md` and the `.sig` are regular files (mode `100644`) within their size
+   limits (16384 and 8192 bytes). Anything else is rejected.
+2. The envelope parses strictly. `from` matches the principal regex before it is used
+   anywhere.
+3. Revoked keys are already out of `effective_msg_signers`. The revocation file is also
+   passed explicitly, because git's revocation setting does not configure a standalone
+   `ssh-keygen`:
+   `ssh-keygen -Y verify -n relevo-msg -I <from> -f effective_msg_signers -r <revoked_keys>
+   -s <id>.sig < <id>.md`. `-I <from>` means the key must be listed for that principal.
+4. The fingerprint that signed is checked against Relevo's own revocation list, as in v1.
+5. `to` equals the receiver, `mailbox` equals the pinned id, and the file sits at exactly
+   `msg/<to>/<id>.md`. A copy anywhere else is rejected.
+6. Time rules as in v1.
+
+**Held, as in 0.1.1.** If step 3 fails, Relevo runs `ssh-keygen -Y check-novalidate -n
+relevo-msg`. If that shows a valid signature by a key that is not an effective signer, the
+message is held, keyed by that key's fingerprint. It is checked again only when that key
+changes (it becomes effective or gets revoked).
+
+**What stays the same.** The sticky revocation union, fail-closed on a missing or malformed
+local list or an invalid line in the mailbox's list, and the pinned ∩ current rule.
+
+**Commits.** v2 senders still sign the commit and put the `.md` and the `.sig` in one
+commit, but delivery depends only on the file's signature. The v1 rules about the one commit
+that adds a file do not apply to `msg/`.
+
+## 4. Version rules
+
+**The folder decides the parser.**
+
+- `inbox/` is v1 only, and its files start with `---`.
+- `msg/` is versioned: Relevo reads the first line to pick the parser.
+
+Folder | First line | What happens
+---|---|---
+`inbox/` | anything | v1 rules, unchanged
+`msg/` | `relevo: 2` | full v2 verification
+`msg/` | `relevo: <n>`, n > 2 | the envelope check, below
+`msg/` | anything else | rejected
+
+**The envelope check, for a newer version.** Relevo checks the signature, as in steps 1
+to 5, and the envelope fields: mailbox pin, recipient, path and expiry. If all pass, it
+records `newer`, not `rejected`. The person sees a fixed notice with nothing from the
+message: «N message(s) need a newer Relevo: update the plugin.» If any check fails, it is
+an ordinary rejection. So a writer can't spam the update notice, and a message replayed
+from another mailbox fails the pin. A `newer` record is checked again when the plugin
+version, the trust inputs or the revocations change, and it is dropped at expiry.
+
+**One budget.** Five messages per hook run across both folders, oldest first.
+
+## 5. Transition
+
+1. Release a client that reads v1 (`inbox/`) and v2 (`msg/`) and still sends v1.
+2. When everyone has updated, the team sets `format: 2` in `.relevo/mailbox` through a
+   reviewed pull request. From then on, senders send v2.
+3. **Sender floor.** Each client keeps `sender_format` in its own config. It rises to the
+   highest `format` it has seen, and it never goes down. If the mailbox later says
+   `format: 1`, the sender keeps sending v2 and `relevo status` warns. An unknown `format`
+   value stops sending, with «update Relevo». This protects senders only. A writer could
+   still reset the file to get new unbound messages from clients that never saw `2`.
+4. **Receiver floor.** Each receiver runs `relevo set min_format 2`, which needs a
+   terminal, is local and only goes up. From then on, v1 messages are rejected for that
+   receiver, and limit 10 is closed for them. Upgrading the client alone does not close
+   replay: without `min_format 2`, a v1 message from another mailbox is still accepted
+   until it expires, as today.
+5. There is no automatic dual send, and no falling back to v1 when a v2 check fails.
+
+## 6. What the receiver remembers
+
+**Decisions follow their inputs.**
+
+- Accepted ids are a set used to drop duplicates. An accepted id is never shown twice.
+- Rejections are keyed by the file's digest, not by its id: `sha256(.md)` and `sha256(.sig)`.
+  Otherwise an invalid file placed first at a path could get that id rejected for good. A
+  different file at the same path is a new decision.
+- Held records are keyed by the signing key, as in 0.1.1.
+- `newer` records are keyed by the file digest plus the trust and revocation state.
+- Expired files are recorded by digest and dropped from the record after their expiry.
+
+**Reinsertion after losing local state: accepted limitation.** If `state.json` is lost,
+anyone with write access can delete the original pair and add it back, and it is accepted
+again until it expires (at most 30 days). v1 rejected that when the history still showed
+two touches. v2 gives that check up on purpose: it was the slow per-file history lookup,
+and v1 was already replayable after a history rollback or a loss of local state. Seen ids
+and expiry still stop replay in normal operation. Back up `RELEVO_HOME` if that matters to
+you.
+
+## 7. Three receiver settings: content, wake, trigger
+
+All three are local settings, changed with `relevo set`, which needs a terminal. None of
+them travels in a message, and none is chosen by the sender.
+
+Setting | Values | Default | Controls
+---|---|---|---
+**Content** (`delivery`) | `full`, `notice` | `full` | what the hook puts in a turn the person started: the text, or only sender, level and id
+**Wake** (`wake`) | `off`, `on` | `off` | whether Relevo may start a turn nobody typed
+**Trigger** (`trigger`) | `prompt`, `poll`, `doorbell` | `prompt` | what makes Relevo look at the mailbox
+
+Rules that connect them:
+
+- **A turn started by wake shows only the notice,** even with content `full`. That applies
+  to every automatic path in that turn, the normal hook included. The text waits for
+  `/relevo:inbox`.
+- **On 2.1.235 a hook can't reliably tell a woken turn from a typed one** (Appendix A,
+  Q3). So, with wake on, every automatic path in that session shows only the notice, even
+  in the person's own turns. The text waits for `/relevo:inbox`. This follows from the
+  test, not from a preference. If Claude Code gives hooks a documented way to tell who
+  started a turn, the person's own turns can go back to content `full`.
+- **Wake off changes nothing.** Content works as it does today.
+- **Wake needs a trigger that runs between prompts** (`poll` or `doorbell`). With `prompt`
+  there is nothing to wake for, and `relevo status` says so.
+
+**Who fetches, and when:**
+
+Trigger | wake off | wake on
+---|---|---
+`prompt` | The hook on SessionStart and UserPromptSubmit, at most once every `poll_seconds` (60 s by default). This is today's behaviour. | Same as off: wake has nothing to do.
+`poll` | A background watcher (section 8) runs `ls-remote` and fetches when the tip changes. It verifies and records the result, but marks nothing read and shows nothing. The next prompt delivers without waiting out `poll_seconds`. No turn starts. | The watcher does the same. When a new verified message for this person appears and the arming rules hold (section 9), it records the message as announced and ends with exit 2 and the fixed notice.
+`doorbell` | `relevo ring` updates `RELEVO_HOME/ring`. The `FileChanged` hook (below) fetches and verifies through the gate, and the next prompt delivers without waiting out `poll_seconds`. Without that hook, the next hook sees a ring newer than its last fetch and fetches at once. No turn starts. | The same `FileChanged` hook, run with `asyncRewake`, fetches and verifies. If the arming rules hold (section 9), it records the message as announced and exits 2 with the fixed notice. No process has to stay running.
+
+**One gate for every fetch.** Every fetch, whoever starts it (hook, watcher or ring), goes
+through the same gate. The gate runs under `state.lock`, in a short transaction that does
+not wait for the lock, and it reads and updates `state.json`:
+
+- `last_fetch` and `last_ring_fetch`;
+- the doorbell minimum, 10 seconds between ring-triggered fetches;
+- the failure backoff, doubling from 30 seconds up to 10 minutes and reset by a success.
+
+## 8. Triggers: the prompt, polling, the doorbell
+
+### Polling
+
+- Each cycle runs `git ls-remote <remote> refs/heads/<branch>` and compares the tip with
+  `last_tip`. It fetches only when the tip changed, through the gate above.
+- The interval is 30 seconds plus a random 0 to 15 seconds, never less than 30
+  (`poll_seconds` for the watcher has a floor of 30). The jitter spreads load and keeps the
+  traffic from looking like a fixed beacon. It does not cap cost; the gate and the work
+  bounds do.
+- With a hardware key that needs a touch, or any SSH setup that would prompt, the watcher's
+  git calls run with `GIT_TERMINAL_PROMPT=0`, `SSH_ASKPASS` unset and
+  `ssh -o BatchMode=yes`. A check that would need a touch or a password fails without
+  asking. The watcher then stops for that session and `relevo status` says why; it doesn't
+  retry in a loop. The person's own prompts still fetch as they do today.
+- `relevo status` shows the trigger, the interval, the last `ls-remote` and fetch, and the
+  backoff state.
+- While the laptop sleeps, nothing runs. After waking, the next cycle (or the next prompt)
+  catches up.
+- Cost: `ls-remote` with git protocol v2 asks only for the one ref, so each check is small.
+  Over SSH, most of the time per check is the connection; SSH connection sharing
+  (`ControlMaster`/`ControlPersist`) cuts that, and it is the person's SSH config, not
+  Relevo's. GitLab.com documents a limit of 600 git operations per minute per user and
+  project, far above one every 30 seconds. Numbers about connection cost and EDR alerts on
+  periodic traffic come from blog posts, not official documentation (Appendix B).
+
+### The doorbell
+
+The doorbell is a way to say «look now». It is a transport extension point, not a message
+channel.
+
+- **It carries nothing trusted.** No text, no sender, no count. When it rings, Relevo
+  fetches and verifies exactly as for a poll. A fake or repeated ring costs at most one
+  fetch, through the gate.
+- **It can't ring too often.** There is a 10-second minimum between fetches it triggers.
+  Rings that arrive close together collapse into one: only the ring file's mtime counts.
+  When a fetch fails, the backoff above applies.
+- **Where it comes from is local config.** The person sets up whatever rings it. It never
+  comes from the repository or a message, and no remote data picks an adapter.
+- **Relevo opens no port and accepts no connection.** The local interface is the file
+  `RELEVO_HOME/ring`, and `relevo ring`, which only updates that file. Anything that can
+  write a file in your home directory can ring.
+- **How a session notices a ring.** Relevo's `SessionStart` hook returns
+  `watchPaths: [RELEVO_HOME/ring]`. Claude Code then runs Relevo's `FileChanged` hook when
+  the file changes. In the tests, an `asyncRewake` `FileChanged` hook on a path named that
+  way woke an idle session (Appendix A, Q6). Every open session with the plugin gets the
+  event, so only the session that owns the wake lease may exit 2; the others only fetch.
+- **The bridge is outside Relevo.** It connects your git server to your laptop. Two
+  examples: a loop on the laptop that runs `ssh <your-git-server> <wait-for-push>`, a command on your
+  own server that blocks until the next push (a long poll against a server you run), then
+  `relevo ring`, then loops; or an internal tool that already pushes events to laptops.
+- **A GitHub or GitLab webhook can't reach a laptop directly.** It needs an endpoint the
+  internet can reach. For a laptop behind NAT, that means a relay (a hosted forwarder or
+  your own server), which is exactly what Relevo avoids running. With a relay you already
+  trust, its local client can run `relevo ring`.
+- **Wake off:** the doorbell only brings the fetch forward. The next prompt doesn't wait out
+  the 60-second throttle, and no turn starts.
+- **Wake on:** a ring takes the same path as a new tip seen by polling.
+
+### Bounds on work a writer can cause
+
+Anyone with write access, even without a valid key, can change the tip often, add many
+files or grow the history. Jitter caps none of that. These do:
+
+- Fetches go through the gate: at most one per poll interval, one per 10 seconds from rings,
+  with backoff on failure.
+- Each check has the hook's time bounds: an 11-second soft budget and a 13-second hard cut
+  for every git call. Files not verified wait for the next check, as in 0.1.1.
+- Each check starts at most 200 new candidate files. A file that keeps failing gets at most
+  2 seconds and only on a new fetch (`trouble`, as in 0.1.1).
+- **Storage.** If `mailbox.git` grows past a local limit (512 MB by default), the watcher
+  stops and delivery stops. The person sees why in `relevo status` and decides what to do.
+  Relevo deletes nothing on its own.
+
+## 9. Wake
+
+Off by default. `relevo set wake on`, which needs a terminal, turns it on for that person
+on that machine.
+
+### How it would work
+
+- **The watcher is a hook.** `Stop` runs `relevo watch` as a hook with `asyncRewake: true`
+  (Appendix A, Q1). It runs in the background, and when it exits with code 2, Claude Code
+  wakes the session and shows its stderr to Claude.
+- **It doesn't run in `-p`.** There, async hooks are killed when the session ends (Q5), and
+  a run in `-p` has no person to tell.
+- **The notice arrives wrapped.** Claude sees it inside
+  `<task-notification><summary>Stop hook feedback</summary>…` as a "Stop hook blocking error
+  from command …", followed by the notice. That wrapper comes from Claude Code, so the notice
+  has to read correctly inside it.
+- **The notice is fixed.** The watcher prints:
+  `Relevo: 1 new message from alice (suggest). Tell your user. The text waits for their next prompt or /relevo:inbox.`
+  - Sender names come only from verified signers.
+  - **It never includes the body.** A turn nobody started sees no text from another person.
+
+### Arming rules
+
+The watcher arms only when all of these hold:
+
+1. `wake` is `on` and the trigger is `poll` or `doorbell`.
+2. **The mode allows it.** The `Stop` input's `permission_mode` is exactly `default` or
+   `plan`. It does not arm when the field is missing or unknown, or for `acceptEdits`,
+   `auto`, `dontAsk` or `bypassPermissions`:
+   - `auto` can approve actions on its own;
+   - `acceptEdits` allows edits;
+   - `dontAsk` still runs pre-approved tools;
+   - in `bypassPermissions` nobody approves anything.
+
+   Even `default` can have broad allow rules; see the residual risk below. `plan` is
+   still open: in one test, a `plan` turn turned into `acceptEdits` (Appendix A, Q4b).
+3. **The mode is checked again.** Each `Stop` and `UserPromptSubmit` compares
+   `permission_mode` with the one the lease recorded. A different one cancels the watcher.
+   (SessionStart doesn't carry `permission_mode` (Appendix A, Q4), so it can't arm one.)
+4. The context is supported: the hook environment says `CLAUDE_CODE_ENTRYPOINT=cli`. In
+   `-p` it said `sdk-cli` (Appendix A, Q7). The variable isn't documented, so any other value,
+   or none, means it doesn't arm. If it changes, wake stops arming, which is the safe
+   direction.
+5. The session's wake budget has room (below).
+
+### Announced is not read
+
+- **Announced ids.** `state.json` keeps `announced` ids apart from read ones. The watcher
+  writes the id to it, atomically, before it exits with 2. It wakes only for verified ids
+  that are not announced yet. Without this, one pending message plus a writer moving the tip
+  would wake Claude after every `Stop`.
+- **Cooldown.** At least 10 minutes between two wakes of the same session. Messages that
+  arrive in between collapse into one notice.
+- **Wake budget.** At most 3 wakes per session. Only the person refills it: a new session
+  (`startup` or `clear`, not `resume` or `compact`), or running `/relevo:inbox`, which
+  Claude can't start on its own (`disable-model-invocation`). A trusted signer who sends a
+  steady stream can't keep Claude busy.
+
+### The lease, and its lifecycle
+
+- **The lease is separate.** The watcher holds `watch.lease`, not `state.lock`. The lease
+  records the session id, pid, permission mode, start time and an expiry. The watcher takes
+  `state.lock` only for short transactions (the gate, verifying, recording announced), so
+  polling never blocks normal delivery.
+- **One watcher, owned by one session.** Only the session named in the lease can wake. A
+  `Stop` from another session doesn't take over a live lease. A lease is stale when its pid
+  is gone or it has expired, and a stale lease can be replaced.
+- **Cancelling.** `SessionEnd` removes the lease and stops the watcher. A mode change does
+  too.
+- **It ends at its own deadline,** a few minutes, below the hook `timeout`; the next `Stop`
+  arms a new one. In the tests, a hook that ran past its `timeout` was killed (exit 143) and
+  did not wake anything (Appendix A, Q1b).
+- **It doesn't outlive its session.** In an interactive session, a background hook kept
+  running after the session ended (Appendix A, Q1c). So the watcher checks every cycle that
+  its parent is still the Claude Code process that started it, and exits when it isn't.
+- **`FileChanged` input has no `permission_mode`.** A ring therefore uses the mode the lease
+  recorded at the last `Stop` or `UserPromptSubmit`.
+
+### What wake does not protect, said plainly
+
+- **The notice limits what Relevo puts in the turn, not what Claude does in it.** A woken
+  Claude can go back to the work it was doing. It can read the mailbox files directly with
+  any tool, or run commands its permissions already allow. The guard only catches some Bash
+  text, so it is a speed bump, not a wall.
+- **The permission mode is only part of the picture.** Arming only in `default` and `plan`
+  helps, but even `default` can carry broad allow rules.
+- **Turn origin.** On 2.1.235 a woken turn fires `UserPromptSubmit` like a typed one, with
+  the same input keys. Some signals exist, but none is a contract:
+  - the wrapped prompt text, which a person can also type;
+  - `stop_hook_active` on the `Stop` that ends the turn;
+  - the transcript's `origin` field.
+
+  So the strict rule applies: in a wake-enabled session, every automatic path shows only
+  the notice, and the text waits for `/relevo:inbox` (Appendix A, Q3).
+- **What would close the gap** is the same thing as for README limit 3: native provenance
+  and approval inside Claude Code
+  ([anthropics/claude-code#87954](https://github.com/anthropics/claude-code/issues/87954)).
+
+**Release condition.** Wake ships only with tests showing that no message body reaches the
+model on any automatic path in a wake-started session, `hook_run` included.
+
+## 10. Review: 18 points and what changed
+
+The review of the first draft numbered its points by part:
+
+- A1 to A10, on the format;
+- B1 to B6, on faster delivery;
+- E1 and E2, on extension points.
+
+Each one below has the corrected rule or, where the risk stays, the reason it is accepted.
+
+# | Point | Rule now, or accepted limitation
+---|---|---
+A1 | The first pin is trust on first use, not proof of the mailbox's identity | `init --mailbox-id` and `trust` compare the id with one obtained through another channel; the remote and the id are shown together; without a local pin, no v2 delivery; the doc says PR review isn't checked by the receiver (section 2)
+A2 | A reset must not weaken policy quietly | A separate `reset-mailbox-id` with a terminal, showing the old and new ids and the consequences; revocations, seen ids, `min_format` and the sender floor stay (section 2)
+A3 | `-I <from>` is right only under conditions | Strict parsing of `from` first; literal principals; a key under two principals is dropped in either list before the intersection (section 3)
+A4 | Namespace migration was missing | Two effective files from the same validated entries, `namespaces="git"` and `namespaces="relevo-msg"`; the mailbox's own `namespaces` option is never copied (section 3)
+A5 | Carry the revocation rules over, not just "a check" | Sticky union, fail-closed, pinned ∩ current, conflicting keys dropped, revoked keys left out of the file and passed with `-r`, Relevo's own fingerprint check, held by key (section 3)
+A6 | Reinsertion after losing local state | **Accepted limitation**: re-adding the original pair is accepted again until expiry (30 days at most). The history check was the slow lookup, and v1 was already replayable after a rollback or a state loss (section 6)
+A7 | `newer` had no verifiable envelope | A frozen six-line envelope from v2 on; signature, mailbox pin, recipient, path and expiry checked before `newer`; a different envelope means a new folder that old clients ignore (sections 3 and 4)
+A8 | Cached decisions must follow their inputs | Rejections keyed by file digest; `newer` by digest plus trust state; held by key; accepted ids kept apart for dropping duplicates (section 6)
+A9 | Routing between the folders | `inbox/` only v1, `msg/` only versioned; both files regular and size-bounded; one five-message budget for both (section 4)
+A10 | The repository's `format` can be rolled back | A local sender floor that only rises, an unknown `format` refused, a rollback ignored with a warning; `min_format 2` is still needed on the receiver (section 5)
+B1 | The notice doesn't limit what the woken Claude does | Residual risk stated plainly; release only with tests showing no body on any automatic path (section 9)
+B2 | Telling who started the turn blocks release | Tested (Appendix A, Q3): on 2.1.235 it can't be told reliably, so in a wake-enabled session every automatic path shows only the notice, and the text waits for `/relevo:inbox` (sections 7 and 9)
+B3 | Refuse bypass, and the mode name alone isn't enough | Arms only in `default` and `plan`; missing or unknown modes are refused; a mode change cancels the watcher (section 9)
+B4 | Keep "announced" apart from "read" | `announced` written atomically before exit 2; 10-minute cooldown; notices collapse; 3 wakes per session, refilled only by the person (section 9)
+B5 | Bound the work a writer can cause | One gate for every fetch (interval, doorbell minimum, backoff); per-check time bounds; 200 new candidates per check; a storage limit that stops the watcher (section 8)
+B6 | Watcher ownership and lifecycle | A lease tied to the session, separate from `state.lock`, with short transactions, cancellation and recovery of stale leases; `-p` detected and refused explicitly (section 9, Appendix A)
+E1 | Keep the transport open, with a tighter contract | Bounded listing and reads, one snapshot id per check, exact bytes, a trust read that fails explicitly; no remote data picks an adapter; authenticity also depends on the trust and revocation rules (section 11)
+E2 | Separate wake from delivery | Three separate local settings (section 7); levels closed; envelope frozen; local hardening and revocation updates need no new wire format (section 11)
+
+## 11. Extension points
+
+Point | Open or closed | Rule
+---|---|---
+Transport | Open, named and versioned | The interface lists names under a prefix with a bound, reads exact bytes with a size bound, puts a set of files as one change, and returns one snapshot id per check (for git, the tip). Reading the trust files fails explicitly: missing and unreadable are different answers, and both stop delivery where v1 stops it. Git is transport 1. The transport is chosen in local config from the adapters built into the client; nothing remote picks or loads an adapter. A transport can't change what counts as authentic: that depends on the file, its signature, the local pins and the trust and revocation rules.
+Trigger (doorbell) | Open, local | Anything local can update `RELEVO_HOME/ring`. It carries no data (section 8).
+Level | Closed | A fixed list per format version: `notify`, `suggest`. A level changes only the wording of the frame, never what the receiver may do. `act` is refused for good, not reserved.
+Content, wake, trigger | Closed, local | Section 7. Never carried in a message.
+Envelope, header keys, trust, revocation, framing | Closed | Changing any of them is a new format version, except local verification hardening and revocation updates, which need no new wire format.
+
+## Appendix A. Feasibility on Claude Code 2.1.235
+
+Tested on 8 December 2026 with Claude Code 2.1.235 on macOS, model Haiku 4.5. Nothing here
+used the Relevo plugin. The test hooks are a small script that appends its stdin to a log;
+it is not part of the repository.
+
+**Setup.**
+
+- **One throwaway project per run**, with `--setting-sources project,local`, so no user
+  settings, user hooks or installed plugins load, and a clean environment.
+- **The "watcher"** is a `Stop` hook with `async: true`, `asyncRewake: true` and
+  `timeout: 120`. It sleeps 6 seconds and exits 2 with a harmless line on stderr.
+- **A counter caps it at 3 wakes per run.** The counter is written before the exit, and a
+  pid file lets you kill the watcher.
+- **Headless runs** used `claude -p … --output-format stream-json --verbose
+  --include-hook-events`.
+- **Interactive runs** drove the real terminal UI through a pseudo-terminal (Python `pty`),
+  typing keystrokes.
+- **Evidence** comes from the hook log (each hook's stdin) and the session transcript. Ids,
+  paths and timestamps are redacted.
+
+Q | Question | Observed | Evidence | UNVERIFIED
+---|---|---|---|---
+1a | Do `async` + `asyncRewake` work in settings hooks and in plugin hooks? | Yes, both. In `-p`, a `SessionStart` hook that exited 2 after 3 s, during a 12-second Bash call, reached Claude in the same turn. The same hook in a plugin loaded with `--plugin-dir` behaved the same. | Settings and plugin runs both show `hook_response … "exit_code": "2", "outcome": "error", "stderr": "Wake test 1 of 3 …"`; the transcript has a queued command with `<task-notification> <summary>Stop hook feedback</summary> … Stop hook blocking error from command "SessionStart:startup": Wake test 1 of 3 …`. Claude's reply mentions the test line. | —
+1b | Largest `timeout`, and what happens when it runs out | `timeout: 86400` was accepted and the hook ran normally. A hook with `timeout: 2` that slept 6 s was killed: exit 143, no stderr, nothing reached Claude. The docs give no maximum (default 600). | `hook_response … "exit_code": "143", "outcome": "error", "stderr": ""`; the hook's line after its sleep never reached the log. | The real upper bound, if there is one
+1c | How long a plain `async` hook (no rewake) lives | In `-p`, it was cancelled when the session ended (3 s in). In an interactive session it ran through 30 idle seconds and **kept running after the session ended** (Ctrl+C twice, then SIGTERM): it was reparented to pid 1 and finished its own 90 seconds. | `-p`: `hook_response … "outcome": "cancelled"`, last tick 1 s before the session ended. Interactive: 36 ticks before closing; the hook process was alive afterwards (`ppid 1`), and ticks continued after the close. | Ending with `/exit` instead of Ctrl+C
+2 | Does an exit 2 wake an idle interactive session? | **Yes.** After one typed prompt and its answer, nobody typed again. The watcher woke the session 6 s after each `Stop`, three times, and the cap stopped it. Each wake was a full turn: Claude answered, and `Stop` ran again. | Hook log: `Stop` (+5.2 s) → wake (+11.3) → `UserPromptSubmit` (+11.3) → `Stop` (+13.2) → wake (+19.2) → … → `cap` after the third. | —
+3a | Does `UserPromptSubmit` fire on a woken turn, and can it be told apart? | **It fires.** Its input has the same keys as for a typed prompt: no `source`, `origin` or similar field. The only difference is the `prompt` text, which arrives wrapped: `<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>Stop hook blocking error from command "…": <stderr>`. A person can type that text too. The `Stop` that ends a woken turn has `stop_hook_active: true`; after a typed prompt it is `false`. The transcript marks the entry `origin: {"kind": "task-notification"}` against `{"kind": "human"}`, but that format isn't documented for hooks. | Hook log: `UserPromptSubmit` keys on both kinds of turn are `cwd, hook_event_name, permission_mode, prompt, prompt_id, session_id, transcript_path`. | Whether other non-human turns (scheduled tasks, messages from other sessions) look the same
+3b | A typed prompt that arrives with a wake | The wake's turn ran first. The prompt typed 0.3 s after the wake waited and then ran as a separate turn. Each turn had its own `UserPromptSubmit` and `prompt_id`; nothing was merged or lost. | Hook log: wake (+11.2) → `UserPromptSubmit` with the wrapped text (+11.3) → `Stop` with `stop_hook_active: true` (+13.0) → `UserPromptSubmit` «Reply with the single word two.» (+13.1) → `Stop` with `stop_hook_active: false`. | A prompt typed in the same instant as the wake
+3c | Compaction | `/compact` ran `PreCompact` (`trigger: manual`), then `SessionStart` with `source: compact`. Neither carries `permission_mode`, and **no `UserPromptSubmit` fired for `/compact`**. The next typed prompt fired `UserPromptSubmit` as usual. | Hook log: `PreCompact` (+38.6) → `SessionStart {source: compact}` (+54.7) → `UserPromptSubmit` «…five.» (+61.0). | Automatic compaction, and a wake during compaction
+4a | Does the input carry `permission_mode`? Which values? | `UserPromptSubmit` and `Stop` carry it; **`SessionStart` doesn't (the key is missing)**, and neither does `FileChanged` or `PreCompact`. In `-p`, `default`, `acceptEdits`, `plan`, `dontAsk` and `bypassPermissions` arrived as given. `auto` arrived as `auto` on `UserPromptSubmit`, and then as `default` on `Stop` in the same turn: the session switched itself (a `status` event with `permissionMode: "default"`, probably because auto mode isn't available for that model). | Six `-p` runs, one per mode. `SessionStart` keys: `cwd, hook_event_name, session_id, source, transcript_path`. | Why `auto` fell back
+4b | A mode change mid-session | Seen on the next `UserPromptSubmit`/`Stop`: after Shift+Tab, `default` → `acceptEdits` → `plan`. **The mode also changed inside a turn without a key from the test driver.** In `plan`, Claude wrote a plan and called `ExitPlanMode`. The transcript recorded the plan as approved, and that turn's `Stop` said `acceptEdits`. No hook runs on a mode change itself. | Hook log: «six» `acceptEdits`/`acceptEdits`; «seven» `UserPromptSubmit` `plan`, `Stop` `acceptEdits`. Transcript: `ExitPlanMode` → «User has approved your plan», then `permission-mode: acceptEdits`. | Why the plan was approved with no key sent (possibly the test driver)
+5 | In `-p`, can an async hook wake anything before the session closes? | It can't start a new turn after the last answer: a plain `async` hook is cancelled at teardown. An `asyncRewake` hook that finishes while a turn is still running is delivered into that turn, as a queued command (Q1a). | `-p` runs: one `UserPromptSubmit` per run (none for the wake), `num_turns: 2`. | —
+6 | Can `FileChanged` serve as the doorbell? Can it wake? | **Yes, for a path outside the project**, named in `watchPaths` by a `SessionStart` hook. Creating that file fired `FileChanged` (`event: "add"`) within a second. An `asyncRewake` `FileChanged` hook that exited 2 woke the idle session (the next `UserPromptSubmit` carried the wrapped text). A file in the project folder named only through the matcher (`ring.txt`), created after the session started, did not fire within 15 s. `FileChanged` input has no `permission_mode`. | Hook log: `FileChanged {file_path: <home>/ring, event: add}` → `UserPromptSubmit` with `<task-notification>…` at the same second. | Repeated rings; whether a file that already exists fires on `change`
+7 | Can a hook tell `-p` from an interactive session? | Through the environment: `CLAUDE_CODE_ENTRYPOINT` was `sdk-cli` in `-p` and `cli` in the interactive session. | Logged by `SessionStart` and `UserPromptSubmit` hooks in both kinds of session. | Whether it stays that way: it isn't documented
+
+**Decisions from these results.**
+
+Result | Decision
+---|---
+A woken idle session runs a full turn (Q2) | `wake` is feasible on 2.1.235 and stays in the proposal, off by default.
+`UserPromptSubmit` fires on woken turns, and nothing documented tells them apart (Q3a) | With wake on, every automatic path shows only the notice, the person's turns included. The text waits for `/relevo:inbox` (section 7).
+`SessionStart`, `FileChanged` and `PreCompact` have no `permission_mode` (Q4a, Q6, Q3c) | Only `Stop` arms the watcher. A ring uses the mode the lease recorded, and `UserPromptSubmit` and `Stop` check it again.
+The mode changes mid-session, sometimes inside a turn, with no hook for the change itself (Q4a, Q4b) | Arm only when that turn's `Stop` says `default` or `plan`. Any other value, a missing one or a change cancels the watcher. `plan` became `acceptEdits` within one turn, so whether to allow `plan` at all is left open for review.
+A hook past its `timeout` is killed and wakes nothing; a plain `async` hook outlives an interactive session (Q1b, Q1c) | The watcher has its own deadline below `timeout`, and it exits when its parent Claude Code process is gone.
+`asyncRewake` works the same in plugin hooks (Q1a) | It can ship in the plugin's `hooks.json`; no user settings needed.
+In `-p`, nothing wakes after the last answer (Q5) | No watcher in `-p`. It is detected with `CLAUDE_CODE_ENTRYPOINT`, and anything but `cli` doesn't arm (Q7).
+A `FileChanged` hook on a `watchPaths` path wakes an idle session (Q6) | The doorbell needs no polling process: `SessionStart` returns `RELEVO_HOME/ring` in `watchPaths` (section 8).
+The wake reaches Claude wrapped as "Stop hook feedback … Stop hook blocking error" (Q1a) | The notice's wording has to make sense inside that wrapper.
+
+**Side effects of the tests.**
+
+- Trusting each throwaway folder added an entry for it to the user's Claude Code state
+  file.
+- In the `plan` turn, Claude wrote its plan file to the user's plans folder. It was
+  deleted after the run.
+
+## Appendix B. Sources
+
+- Claude Code hooks reference, <https://code.claude.com/docs/en/hooks>: `async`,
+  `asyncRewake`, timeouts, common input fields (`permission_mode`), `UserPromptSubmit`
+  triggers, `Stop` input, `FileChanged`, behaviour with `-p`.
+- Claude Code permission modes, <https://code.claude.com/docs/en/permission-modes>.
+- OpenSSH `ssh-keygen` manual, <https://man.openbsd.org/ssh-keygen>: `-Y verify`, `-I`, `-r`,
+  `check-novalidate`, the allowed signers format and `namespaces`.
+- Git protocol v2 (`ls-refs`), in git's own documentation (`gitprotocol-v2`).
+- GitLab.com rate limits, in GitLab's documentation (git operations per user and project).
+- **From blog posts and vendor articles, not official documentation:** the cost of the SSH
+  handshake per `ls-remote` and how much `ControlMaster` saves, and EDR products flagging
+  periodic outbound traffic as beaconing. Treat these as reasons for the defaults (jitter,
+  opt-in), not as measured facts.
