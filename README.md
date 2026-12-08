@@ -154,6 +154,9 @@ Or inside Claude Code: `/plugin marketplace add tres-caras/relevo`, then
 
 The plugin does nothing until you set up a mailbox with `relevo init`. To try it with a
 colleague, follow [docs/try-it-with-a-colleague.md](docs/try-it-with-a-colleague.md).
+For five ways two people use it (handoff, review request, a question, research context,
+on-call), and a recipe to try each one on a single machine, see
+[docs/use-cases.md](docs/use-cases.md).
 
 **Requirements:** git 2.34 or later (SSH signing), OpenSSH with `ssh-keygen -Y`, Python 3.9
 or later. Tested on macOS with git 2.50, OpenSSH 10.2 and Python 3.14, with the mailbox

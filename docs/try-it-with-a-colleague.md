@@ -122,6 +122,9 @@ To check right away: `/relevo:inbox`.
 Try a `suggest` too, for example asking Bob's session to look at a branch. Bob's Claude
 should tell Bob what arrived and wait for him, not go do it.
 
+For what to send and when (a handoff, a review request, a question, research context, an
+on-call heads-up), see [use-cases.md](use-cases.md).
+
 A message can be up to 7,000 characters; for anything longer, send where to find it (a
 branch, a document). If many messages pile up, a session shows the 5 oldest and says how
 many are left; `/relevo:inbox` shows them 20 at a time.
