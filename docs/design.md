@@ -263,7 +263,9 @@ unless your user asks you to. Tell your user what arrived and let them decide.
   it, it skips), and uses an 8-second fetch timeout.
 - `PreToolUse` on `Bash` runs `relevo guard`: a command that runs `relevo send`, `init`,
   `trust`, `revoke` or `set` gets `permissionDecision: "ask"`. It matches text, so it is a
-  speed bump, not a wall. It asks instead of denying because a text match also hits
+  speed bump, not a wall: it ignores case (macOS file systems do, so `RELEVO` runs the same
+  program) and reads `${IFS}`/`$IFS` as a space, and a symlink with another name or a
+  script that runs the command from inside still gets past it. It asks instead of denying because a text match also hits
   harmless commands (a commit message, a `grep`); the TTY check in those commands is what
   actually stops them from running inside Claude's Bash tool.
 - The guard also asks before `relevo inbox` and `relevo show`. Reading marks messages as

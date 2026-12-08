@@ -635,6 +635,18 @@ class TestGuardAndSending(World):
         # message text that mentions a command is not a command
         self.assertEqual(self.guard(send.replace("hi", "please run relevo trust")), "ask")
 
+    def test_49_guard_case_and_ifs(self):
+        # macOS file systems ignore case, so RELEVO runs the same program; the shell turns
+        # $IFS into a space. Both used to get past the guard.
+        self.assertEqual(self.guard("/x/bin/RELEVO send --to a --level notify"), "ask")
+        self.assertEqual(self.guard("Relevo inbox"), "ask")
+        self.assertEqual(self.guard("relevo${IFS}inbox"), "ask")
+        self.assertEqual(self.guard("relevo$IFS'trust'"), "ask")
+        self.assertEqual(self.guard("RELEVO${IFS}send${IFS}--to${IFS}a <<'E'\nrelevo trust\nE"), "ask")
+        # Accepted on purpose: prose that names a command now asks too (a commit message).
+        self.assertEqual(self.guard('git commit -m "Relevo show works again"'), "ask")
+        self.assertIsNone(self.guard("RELEVO status"))
+
     def test_18_alternating_senders_and_stale_clone(self):
         self.send("alice", "bob", "a1\n")
         self.send("bob", "alice", "b1\n")

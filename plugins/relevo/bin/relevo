@@ -1516,7 +1516,12 @@ def cmd_log(args):
 # ---------------------------------------------------------------------------- guard
 
 # `relevo`, a path ending in it, or a wrapper named like it (relevo-bob), then the subcommand.
-SUBCMD = re.compile(r"""(?<![\w-])relevo[\w.-]*["']?\s+["']?(send|init|trust|revoke|set|inbox|show)["']?(?![\w-])""")
+# Case is ignored (on macOS the file system does, so RELEVO runs the same program), and $IFS
+# is read as the space the shell turns it into. Prose that names a command (a commit message
+# saying "Relevo show") is asked about too: a false alarm is the safe side.
+SUBCMD = re.compile(r"""(?<![\w-])relevo[\w.-]*["']?\s+["']?(send|init|trust|revoke|set|inbox|show)["']?(?![\w-])""",
+                    re.IGNORECASE)
+IFS_RE = re.compile(r"\$\{IFS[^}]*\}|\$IFS\b")
 
 
 def strip_send_heredoc(cmd):
@@ -1529,7 +1534,7 @@ def strip_send_heredoc(cmd):
             continue
         out.append(line)
         m = re.search(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1", line)
-        if m and re.search(r"relevo[\"']?\s+send", line):
+        if m and re.search(r"relevo[\w.-]*[\"']?\s+[\"']?send", line, re.IGNORECASE):
             delim = m.group(2)
     return "\n".join(out)
 
@@ -1541,7 +1546,7 @@ def cmd_guard(args):
         cmd = (data.get("tool_input") or {}).get("command")
         if not isinstance(cmd, str):
             return 0
-        kinds = set(SUBCMD.findall(strip_send_heredoc(cmd)))
+        kinds = set(k.lower() for k in SUBCMD.findall(strip_send_heredoc(IFS_RE.sub(" ", cmd))))
         if kinds & {"init", "trust", "revoke", "set"}:
             # "ask", not "deny": the TTY check in the command is the real stop, and a deny
             # would hit harmless commands that merely mention these words (git commit, grep).

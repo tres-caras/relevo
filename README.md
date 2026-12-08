@@ -102,8 +102,11 @@ nothing in the mailbox ever runs on your machine.
    live in `~/.relevo`. Anything that can write there can change what you trust. That
    includes an agent with unrestricted shell access. `relevo init`, `trust`, `revoke` and
    `set` refuse to run without a terminal, and the plugin's guard asks before Claude's Bash
-   tool runs them, but both checks only slow an agent down. Use Claude Code's sandbox or
-   deny rules to keep agents away from `~/.relevo` (see the guide).
+   tool runs them, but both checks only slow an agent down. The guard reads the command's
+   text: a symlink with another name, or a script that runs `relevo trust` from inside
+   (`python -c "subprocess.run(...)"`), is not caught. The terminal check can be faked too
+   (`script`, Python's `pty.spawn`). What holds is keeping agents out of `~/.relevo`:
+   Claude Code's sandbox, or deny rules (see the guide).
 5. **Whoever can use your signing key can send as you.** That includes your own agent if
    it has a shell and your ssh-agent is unlocked. Use a key only for Relevo. A hardware
    key (`ed25519-sk`), which needs a touch for every signature, is better still.
@@ -111,7 +114,10 @@ nothing in the mailbox ever runs on your machine.
    Tested with Claude Code 2.1.235 on 8 December 2026: it still asked with
    `--dangerously-skip-permissions`. That behaviour isn't documented, so a later version
    could change it. Add the `ask` rule from the guide as a second, independent check, and
-   send a test message after upgrading Claude Code.
+   send a test message after upgrading Claude Code. Both checks read the command's text,
+   so the same ways around them apply (a renamed copy, a script that sends from inside);
+   the guard ignores case and reads `$IFS` as a space, and that is all it normalizes. An
+   agent that can use your signing key can send as you (limit 5).
 7. **Who talks to whom is visible.** Folder names, times and senders are in the git
    history for everyone with read access.
 8. **Server-side review is not checked.** The team should change `allowed_signers` through
