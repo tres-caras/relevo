@@ -214,6 +214,10 @@ bind the model the way code does.
 over SSH. Relevo is smaller on purpose: asynchronous, no server of its own, and nothing to
 approve beyond a git repository.
 
+## What's next
+
+A message format bound to one mailbox, and faster delivery (polling, a doorbell, an opt-in wake), proposed and not implemented: [docs/format-v2.md](docs/format-v2.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
