@@ -107,10 +107,11 @@ nothing in the mailbox ever runs on your machine.
 5. **Whoever can use your signing key can send as you.** That includes your own agent if
    it has a shell and your ssh-agent is unlocked. Use a key only for Relevo. A hardware
    key (`ed25519-sk`), which needs a touch for every signature, is better still.
-6. **Bypass mode skips prompts.** The plugin's guard asks before `relevo send`, but whether
-   a hook's "ask" prompts when permissions are bypassed is not documented, and it is
-   untested here. Add the `ask` rule from the guide and send a test message to check that
-   you are asked.
+6. **Bypass mode skips prompts, mostly.** The plugin's guard asks before `relevo send`.
+   Tested with Claude Code 2.1.235 on 8 December 2026: it still asked with
+   `--dangerously-skip-permissions`. That behaviour isn't documented, so a later version
+   could change it. Add the `ask` rule from the guide as a second, independent check, and
+   send a test message after upgrading Claude Code.
 7. **Who talks to whom is visible.** Folder names, times and senders are in the git
    history for everyone with read access.
 8. **Server-side review is not checked.** The team should change `allowed_signers` through

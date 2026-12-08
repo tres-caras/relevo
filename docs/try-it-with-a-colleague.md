@@ -100,7 +100,8 @@ plugin's own check.
 Both rules match text, so a determined agent can get around them (for example through
 `sh -c`). For a real boundary, use Claude Code's sandbox and keep `~/.relevo` and `~/.ssh`
 out of its writable paths. If you run Claude Code with permissions bypassed, send a test
-message first and check that you are asked before it goes out.
+message first and check that you are asked before it goes out (with Claude Code 2.1.235 it
+asks, but that isn't documented behaviour).
 
 ## 6. Send and receive
 
