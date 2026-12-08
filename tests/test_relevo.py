@@ -450,9 +450,9 @@ class TestReviewFixes(World):
         cfg = json.loads(cfgfile.read_text())
         cfg["poll_seconds"] = 3600
         cfgfile.write_text(json.dumps(cfg))
-        for i in range(6):
-            self.send("alice", "bob", "msg%d\n" % i)
-        first = self.context(self.hook("bob"))                    # delivers 5, one is left over
+        for i in range(2):   # two long ones: one per hook run, the other left over
+            self.send("alice", "bob", "msg%d %s\n" % (i, "x" * 5000))
+        first = self.context(self.hook("bob"))
         self.assertIn("1 more message", first)
         moved = self.tmp / "remote-moved.git"
         os.rename(str(self.remote), str(moved))
@@ -646,21 +646,26 @@ class TestVolume(World):
     def bodies(self, text, prefix):
         return re.findall(r"^(%s\d+)$" % prefix, text, re.M)
 
-    def test_32_five_per_prompt_in_the_order_they_were_sent(self):
+    def test_32_more_than_five_show_five_and_leave_the_rest_for_inbox(self):
         for i in range(12):   # many share a second, so their ids alone would sort at random
             self.send("alice", "bob", "m%d\n" % i)
         out = self.hook("bob")
         self.assertEqual(self.bodies(self.context(out), "m"), ["m0", "m1", "m2", "m3", "m4"])
-        self.assertIn("5 new messages from alice (5 notify)", out["systemMessage"])
-        self.assertIn("7 more messages waiting", out["systemMessage"])
         self.assertTrue(self.context(out).startswith("Relevo: 5 new messages,"))
-        out = self.hook("bob", HOOK_PROMPT)                       # throttled: served from the last fetch
-        self.assertEqual(self.bodies(self.context(out), "m"), ["m5", "m6", "m7", "m8", "m9"])
-        self.assertIn("2 more messages waiting", out["systemMessage"])
-        out = self.hook("bob", HOOK_PROMPT)
-        self.assertEqual(self.bodies(self.context(out), "m"), ["m10", "m11"])
-        self.assertNotIn("waiting", out["systemMessage"])
-        self.assertIsNone(self.hook("bob", HOOK_PROMPT))
+        self.assertIn("5 new messages from alice (5 notify)", out["systemMessage"])
+        self.assertIn("up to 7 more messages waiting: read them with /relevo:inbox", out["systemMessage"])
+        self.assertIn("not shown here; your user can read them with /relevo:inbox", self.context(out))
+        self.assertIsNone(self.hook("bob", HOOK_PROMPT))           # no batch on every prompt
+        self.assertIsNone(self.hook("bob"))
+        self.assertIn("up to 7 message(s) left for /relevo:inbox", self.cli("bob", "status").stdout)
+        self.send("alice", "bob", "later\n")                       # a new one still arrives by itself
+        out = self.hook("bob")
+        self.assertEqual(re.findall(r"^(later|m\d+)$", self.context(out), re.M), ["later"])
+        self.assertIn("up to 7 still waiting for /relevo:inbox", out["systemMessage"])
+        inbox = self.cli("bob", "inbox").stdout
+        self.assertEqual(self.bodies(inbox, "m"), ["m%d" % i for i in range(5, 12)])
+        self.assertNotIn("waiting", inbox)
+        self.assertNotIn("waiting", self.cli("bob", "status").stdout)
         self.assertIsNone(self.hook("bob"))
 
     def test_33_inbox_reads_twenty_at_a_time(self):

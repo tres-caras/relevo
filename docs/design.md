@@ -201,6 +201,12 @@ unless your user asks you to. Tell your user what arrived and let them decide.
 - At most 5 messages and 8000 characters per hook run (the hook output cap is 10,000), so a
   message near the 7000-character limit arrives alone. Messages that do not fit stay unseen,
   and both the model and the person are told how many are left.
+- When more than 5 are waiting, the hook shows the 5 oldest and leaves the rest for
+  `/relevo:inbox`, instead of adding a batch to every prompt. It keeps their ids in
+  `state.json` (`for_inbox`) only as a marker: nothing is recorded as verified, and
+  `/relevo:inbox` verifies each one before showing it. Later hook runs skip them, still
+  deliver new messages, and remind the person how many wait. A message left over for another
+  reason (a long one that didn't fit, or the time budget) arrives on the next prompts.
 - Work per run is bounded. Pending files are verified oldest first, and verification stops
   once there are enough messages to show or the time budget runs out (11 seconds from the
   start of the hook, which Claude Code kills at 15). Files not verified yet are never shown
@@ -222,8 +228,8 @@ unless your user asks you to. Tell your user what arrived and let them decide.
 - `SessionStart` (startup, resume, clear, compact) and `UserPromptSubmit` run
   `relevo hook`. `UserPromptSubmit` fetches at most once every `poll_seconds` (default 60).
   Between fetches it only delivers messages left over from the last run (over the
-  5-message cap), and only if that last fetch succeeded. A backlog therefore drains 5 per
-  prompt, or 20 per `/relevo:inbox`.
+  character cap or the time budget), and only if that last fetch succeeded. More than 5
+  waiting are left for `/relevo:inbox`, which shows 20 per call.
 - `relevo hook` always exits 0, takes the lock without waiting (if another session holds
   it, it skips), and uses an 8-second fetch timeout.
 - `PreToolUse` on `Bash` runs `relevo guard`: a command that runs `relevo send`, `init`,

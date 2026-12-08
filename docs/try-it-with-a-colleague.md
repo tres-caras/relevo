@@ -123,8 +123,8 @@ Try a `suggest` too, for example asking Bob's session to look at a branch. Bob's
 should tell Bob what arrived and wait for him, not go do it.
 
 A message can be up to 7,000 characters; for anything longer, send where to find it (a
-branch, a document). If many messages pile up, a session gets 5 at a time and the notice
-says how many are left; `/relevo:inbox` shows them 20 at a time.
+branch, a document). If many messages pile up, a session shows the 5 oldest and says how
+many are left; `/relevo:inbox` shows them 20 at a time.
 
 ## 7. When something goes wrong
 

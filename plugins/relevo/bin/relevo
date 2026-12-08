@@ -526,6 +526,8 @@ class Result:
         self.expired = []
         self.notes = []
         self.unchecked = 0   # pending files not verified in this run (limit or time budget)
+        self.unchecked_keys = []
+        self.present = set()  # every id in inbox/<me>/ at this tip
 
 
 def record(state, key, status, sender, reason, now, **extra):
@@ -546,12 +548,14 @@ def arrival_order(mb, tip, prefix, timeout=30):
     return order
 
 
-def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, skip_announced=False):
+def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, skip_announced=False,
+                  skip_keys=()):
     """Refresh revocations and effective signers, then verify pending files in inbox/<me>/,
     oldest first. Rejected/expired/held ids are recorded in `state`; accepted ones are
     returned and recorded by the caller once shown. Work is bounded: verification stops once
     `limit` messages are accepted or at `deadline` (time.monotonic()), and the files not
-    verified yet are counted in `res.unchecked`, never shown or recorded."""
+    verified yet are counted in `res.unchecked`, never shown or recorded. `skip_keys`: ids
+    the hook left for /relevo:inbox."""
     res = Result()
     mb = cfg.mailbox
     # Revocation list: git treats a missing file as "nothing revoked", so we check it.
@@ -622,7 +626,10 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         rel = name[len(prefix):]
         base = rel[:-3] if rel.endswith(".md") else rel
         key = base if ID_RE.fullmatch(base) else "bad:" + re.sub(r"[^A-Za-z0-9._/-]", "?", rel)[:80]
+        res.present.add(key)
         if only is not None and key != only:
+            continue
+        if key in skip_keys:
             continue
         rec = state["seen"].get(key)
         recheck = False
@@ -659,6 +666,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
                 res.held.append((key, rec.get("reason", HELD_REASON), rec.get("sender", "unknown")))
             else:
                 res.unchecked += 1
+                res.unchecked_keys.append(key)
             continue
         try:
             if otype != "blob":
@@ -802,7 +810,8 @@ def hook_run(cfg, event, start=None):
         notes = history_note(cfg, state, tip)
         notice = cfg.get("delivery", "full") == "notice"
         res = check_mailbox(cfg, state, tip, now, limit=HOOK_MAX_MESSAGES,
-                            deadline=start + HOOK_BUDGET, skip_announced=notice)
+                            deadline=start + HOOK_BUDGET, skip_announced=notice,
+                            skip_keys=set(state.get("for_inbox", [])))
         if res.blocked:
             save_state(cfg, state)
             emit(event, None, "Relevo: %s" % res.blocked)
@@ -821,7 +830,17 @@ def hook_run(cfg, event, start=None):
             else:
                 record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=True)
         more = more_waiting(len(pending) - len(shown), res.unchecked)
-        state["backlog"] = more is not None
+        # More than HOOK_MAX_MESSAGES waiting: show the oldest ones and leave the rest for
+        # /relevo:inbox, instead of adding a batch to every prompt. Only a marker: nothing
+        # is recorded as verified, and /relevo:inbox verifies each one before showing it.
+        # (Leftovers for other reasons, a long message or the time budget, arrive on the
+        # next prompts as before.)
+        overflow = len(res.accepted) >= HOOK_MAX_MESSAGES and res.unchecked > 0
+        prev_left = prune_for_inbox(state, res.present)
+        if overflow:
+            state["for_inbox"] = prev_left + [m["id"] for m in pending[len(shown):]] + res.unchecked_keys
+        state["backlog"] = more is not None and not overflow
+        left = len(state.get("for_inbox", []))
         state["last_tip"] = tip
         held_changed = len(res.held) != state.get("held_count", 0)
         state["held_count"] = len(res.held)
@@ -830,19 +849,39 @@ def hook_run(cfg, event, start=None):
         if shown:
             parts.append("new message from " + summarize_senders(shown) if len(shown) == 1
                          else "%d new messages from %s" % (len(shown), summarize_senders(shown)))
-        if more:
-            parts.append(more + " (/relevo:inbox reads up to %d at a time)" % INBOX_MAX_MESSAGES)
+        if overflow:
+            parts.append("up to %d more message%s waiting: read them with /relevo:inbox (%d at a time)"
+                         % (left, "" if left == 1 else "s", INBOX_MAX_MESSAGES))
+        elif more:
+            parts.append(more + " (they arrive on your next prompts, or read them with /relevo:inbox)")
+        if shown and left and not overflow:
+            parts.append("up to %d still waiting for /relevo:inbox" % left)
         if res.rejected:
             parts.append("%d rejected (%s; see `relevo log`)" % (len(res.rejected), res.rejected[0][1]))
         if held_changed and res.held:
             parts.append("%d held (signed by keys you have not trusted; see `relevo status`)" % len(res.held))
         parts += notes + res.notes
         if shown or parts:
-            note = more + "; they arrive on your next prompts or with /relevo:inbox." if more else None
+            if overflow:
+                note = ("Up to %d more message%s waiting are not shown here; your user can read them with "
+                        "/relevo:inbox." % (left, "" if left == 1 else "s"))
+            else:
+                note = more + "; they arrive on your next prompts or with /relevo:inbox." if more else None
             ctx = frame(shown, note, notice) if shown else None
             emit(event, ctx, "Relevo: " + "; ".join(parts) if parts else None)
     finally:
         lock.release()
+
+
+def prune_for_inbox(state, present):
+    """Ids the hook left for /relevo:inbox that are still in the mailbox and not done."""
+    keep = []
+    for k in state.get("for_inbox", []):
+        rec = state["seen"].get(k)
+        if k in present and k not in keep and (rec is None or (rec["status"] == "accepted" and not rec.get("read"))):
+            keep.append(k)
+    state["for_inbox"] = keep
+    return keep
 
 
 def history_note(cfg, state, tip):
@@ -890,6 +929,7 @@ def cmd_inbox(args):
                 record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=True)
             more = more_waiting(len(res.accepted) - len(shown), res.unchecked)
             state["backlog"] = more is not None
+            prune_for_inbox(state, res.present)
             save_state(cfg, state)
             notes += res.notes
             if args.json:
@@ -1295,6 +1335,8 @@ def cmd_status(args):
     rev, _ = parse_revoked(cfg.revoked.read_text()) if cfg.revoked.is_file() else ([], [])
     print("revoked keys: %d%s" % (len(rev), "" if cfg.revoked.is_file() else " (FILE MISSING: nothing is delivered)"))
     print("last fetch: %s" % (iso(st["last_fetch"]) if st.get("last_fetch") else "never"))
+    if st.get("for_inbox"):
+        print("waiting:    up to %d message(s) left for /relevo:inbox" % len(st["for_inbox"]))
     counts = {}
     for rec in st["seen"].values():
         counts[rec["status"]] = counts.get(rec["status"], 0) + 1

@@ -121,8 +121,9 @@ nothing in the mailbox ever runs on your machine.
    and at most once a minute after that. If you have several sessions open, the first one
    that checks shows the message, and that includes headless, scheduled and background
    sessions where nobody is reading. `relevo show <id>` prints a delivered message again.
-   A session gets at most 5 messages at a time (one, if it is long); the rest wait for
-   your next prompts, or `/relevo:inbox` shows them 20 at a time.
+   A session gets at most 5 messages at a time (one, if it is long). When more are waiting,
+   it shows the 5 oldest and says how many are left; `/relevo:inbox` shows them 20 at a
+   time.
    If you run many unattended sessions, `relevo set delivery notice` makes the hook announce
    only who wrote; the text then waits for `/relevo:inbox`. A revocation reaches you the
    same way as messages: until your plugin next fetches the mailbox, it doesn't know about
