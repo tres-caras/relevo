@@ -154,9 +154,13 @@ delimited frame; a badly named file shows as "(badly named file)", never by its 
 
 **Held messages.** When the only problem is that the signing key is not trusted yet, the
 message is held: never shown, and mentioned only when the number of held messages changes.
-It is checked again only when what it depends on changes (the effective signers or the
-revocation list; `state.json` keeps a digest of both with each held record), so a pile of
-held messages can't use up every run's time budget. This keeps a new colleague's first messages from being lost
+It is checked again only when what it depends on changes: its own signing key becomes an
+effective signer (or one under another principal), or is revoked. `state.json` keeps the
+key's fingerprint and the principal it was effective under, if any, with each held record.
+Any writer can change the trust inputs, so a change that has nothing to do with that key
+does not make it be checked again, and a pile of held messages can't use up every run's
+time budget. (Held records from 0.1.0 have no fingerprint: they are checked again when the
+effective signers or the revocation list change, and get it then.) This keeps a new colleague's first messages from being lost
 because the receiver hadn't run `relevo trust` yet. Once the receiver trusts that key,
 the held messages are delivered: the key is now trusted, so they are authentic.
 

@@ -815,8 +815,8 @@ class TestVolume(World):
         self.assertIn("4 held", out2["systemMessage"])
         self.assertIn("good1", self.context(out3))
         self.assertEqual(len(calls), 5)                            # each held message verified once
-        # Any writer can change the trust inputs (here, an unsigned commit drops carol). Held
-        # messages are then checked again, but after new ones, so a real message still arrives.
+        # Any writer can change the trust inputs (here, an unsigned commit drops carol). That
+        # says nothing about Mallory's key, so her held messages are not checked again.
         cur = self.git(self.remote, "show", "main:.relevo/allowed_signers")
         kept = "".join(l + "\n" for l in cur.splitlines() if not l.startswith("carol "))
         self.forge({".relevo/allowed_signers": ("100644", kept.encode())}, msg="carol leaves")
@@ -827,13 +827,40 @@ class TestVolume(World):
         with budget[0], budget[1], budget[2]:
             out4 = self.hook_inproc(mod, "bob")
         self.assertIn("good2", self.context(out4))
-        self.assertEqual(len(calls), 2)                            # good2, then one held re-check
+        self.assertEqual(len(calls), 1)                            # good2 only
         self.assertNotIn("held", out4["systemMessage"])            # still 4 held: no nagging
         self.assertNotIn("waiting", out4["systemMessage"])
         del calls[:]
         with mock.patch.object(mod, "verify_entry", counting):
-            self.assertIsNone(self.hook_inproc(mod, "bob"))        # the other three, still held
-        self.assertEqual(len(calls), 3)
+            self.assertIsNone(self.hook_inproc(mod, "bob"))        # all four still held, unchecked
+        self.assertEqual(len(calls), 0)
+
+    def test_46_held_messages_are_checked_again_when_their_key_changes(self):
+        held = [self.put("mallory", "bob", "mallory", body="h%d\n" % i) for i in range(2)]
+        self.assertIn("2 held", self.hook("bob")["systemMessage"])
+        # A state.json from 0.1.0 has no key on its held records: those use the digest of all
+        # the trust inputs, and get the key once they are checked again.
+        path = self.tmp / "bob" / "state.json"
+        st = json.loads(path.read_text())
+        for mid in held:
+            del st["seen"][mid]["fp"], st["seen"][mid]["fp_as"]
+        path.write_text(json.dumps(st))
+        cur = self.git(self.remote, "show", "main:.relevo/allowed_signers")
+        kept = "".join(l + "\n" for l in cur.splitlines() if not l.startswith("carol "))
+        self.forge({".relevo/allowed_signers": ("100644", kept.encode())}, msg="carol leaves")
+        self.hook("bob")
+        st = json.loads(path.read_text())
+        for mid in held:
+            self.assertEqual(st["seen"][mid]["status"], "held")
+            self.assertTrue(st["seen"][mid]["fp"].startswith("SHA256:"))
+        # Her key is revoked (any writer can add a revocation; the list only grows): the
+        # held messages are checked again and rejected for good.
+        line = open(self.keys["mallory"] + ".pub").read().split()
+        self.forge({".relevo/revoked_keys": ("100644", ("%s %s\n" % (line[0], line[1])).encode())},
+                   msg="revoke mallory")
+        self.hook("bob")
+        for mid in held:
+            self.assertRegex(self.log("bob"), mid + r".*revoked")
 
     def test_36_sender_summary_groups_levels(self):
         mod = load_module()

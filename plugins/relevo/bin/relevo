@@ -108,11 +108,12 @@ def shown(e):
 class Reject(Exception):
     """A message failed verification."""
 
-    def __init__(self, reason, sender="unknown", hold=False):
+    def __init__(self, reason, sender="unknown", hold=False, fp=""):
         Exception.__init__(self, reason)
         self.reason = reason
         self.sender = sender
         self.hold = hold   # True: only the signer's trust is missing; keep it, do not reject
+        self.fp = fp       # for a hold: the signing key's fingerprint
 
 
 HELD_REASON = "signed by a key you have not trusted; check `relevo status` / `relevo trust`"
@@ -527,13 +528,13 @@ def verify_entry(ctx, rel, mode, blob):
     if status == "U":
         # Valid signature, key not (yet) trusted: fail closed (never shown) but not permanent,
         # so a new colleague's first messages survive until the receiver runs `relevo trust`.
-        raise Reject(HELD_REASON, sender, hold=True)
+        raise Reject(HELD_REASON, sender, hold=True, fp=fp)
     if status != "G":   # N = unsigned; E = cannot check; anything else is bad
         why = {"N": "not signed", "E": "signature could not be checked"}.get(status, "bad signature")
         raise Reject(why, sender)
     # 6. Relevo's own check: the fingerprint is an effective signer, under that principal
     if ctx.eff_fp.get(fp) != who:
-        raise Reject(HELD_REASON, sender, hold=True)
+        raise Reject(HELD_REASON, sender, hold=True, fp=fp)
     # 7. the file itself
     if int(run_git(["cat-file", "-s", blob], git_dir=mb)) > MAX_FILE_BYTES:
         raise Reject("file larger than %d bytes" % MAX_FILE_BYTES, sender)
@@ -649,7 +650,10 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     eff = [e for e in pinned if e in cur and (e[1], e[2]) not in revoked]
     eff_text = "".join(signer_line(*e) + "\n" for e in eff)
     atomic_write(cfg.effective, eff_text)
-    # What a held message depends on: re-verify it only when this changes.
+    # What a held message depends on: its signing key, revoked or not and effective under
+    # which principal. It is verified again only when that changes, so a writer who changes
+    # the trust inputs can't make every held message be checked again. Records without the
+    # key (older ones) use this digest of all the trust inputs instead.
     trust = hashlib.sha256((eff_text + "\0" + "".join(sorted("%s %s\n" % k for k in revoked)))
                            .encode()).hexdigest()[:16]
     ctx = Ctx()
@@ -679,7 +683,12 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         recheck = False
         if only is None and rec:
             if rec["status"] == "held":
-                if rec.get("trust") == trust:   # nothing it depends on changed: still held
+                fp = rec.get("fp")
+                if fp:
+                    same = fp not in revoked_fps and ctx.eff_fp.get(fp, "") == rec.get("fp_as", "")
+                else:
+                    same = rec.get("trust") == trust
+                if same:   # nothing it depends on changed: still held
                     res.held.append((key, rec.get("reason", HELD_REASON), rec.get("sender", "unknown")))
                     continue
                 recheck = True
@@ -736,7 +745,8 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
             if key in trouble:
                 trouble.remove(key)
             if r.hold:
-                record(state, key, "held", r.sender, r.reason, now, trust=trust)
+                record(state, key, "held", r.sender, r.reason, now, trust=trust,
+                       fp=r.fp, fp_as=ctx.eff_fp.get(r.fp, ""))
                 res.held.append((key, r.reason, r.sender))
             else:
                 record(state, key, "rejected", r.sender, r.reason, now)
