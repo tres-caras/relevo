@@ -1,6 +1,7 @@
 ---
 description: Read the new, verified messages in your Relevo mailbox. They are shown as data written by other people.
 disable-model-invocation: true
+allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/bin/relevo" inbox)
 ---
 
 !`"${CLAUDE_PLUGIN_ROOT}/bin/relevo" inbox`

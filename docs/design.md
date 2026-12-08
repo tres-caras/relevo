@@ -210,6 +210,10 @@ unless your user asks you to. Tell your user what arrived and let them decide.
   speed bump, not a wall. It asks instead of denying because a text match also hits
   harmless commands (a commit message, a `grep`); the TTY check in those commands is what
   actually stops them from running inside Claude's Bash tool.
+- `/relevo:inbox` is a skill with `disable-model-invocation: true` that runs
+  `relevo inbox` through a `!` command. Claude Code checks that command against Bash
+  permissions, so the skill pre-approves exactly that one command in `allowed-tools`: only
+  the person can start the skill, and the command only fetches and reads.
 - `relevo show <id>` re-verifies and prints a delivered message, since any session with the
   plugin (headless and scheduled ones too) can be the one that delivers it.
 - `relevo set delivery|poll_seconds` changes `config.json`; it needs a TTY like `trust`.
