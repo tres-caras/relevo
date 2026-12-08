@@ -223,7 +223,13 @@ unless your user asks you to. Tell your user what arrived and let them decide.
   `/relevo:inbox`, instead of adding a batch to every prompt. It keeps their ids in
   `state.json` (`for_inbox`) only as a marker: nothing is recorded as verified, and
   `/relevo:inbox` verifies each one before showing it. Later hook runs skip them, still
-  deliver new messages, and remind the person how many wait. A message left over for another
+  deliver new messages, and remind the person how many wait: at every new session, and on
+  prompts at most every 30 minutes, even when the prompt does not fetch. The reminder goes
+  only to the person (`systemMessage`), never into the model's context, so it does not
+  invite the model to fetch them. With time to spare (at most 1 second per run), the hook
+  verifies the waiting ones without showing them, to learn when each expires
+  (`waiting_expires` in `state.json`); rejected, held and expired ones are recorded then,
+  and one whose expiry has passed is recorded as expired and stops counting as waiting. A message left over for another
   reason (a long one that didn't fit, or the time budget) arrives on the next prompts.
 - Work per run is bounded. Pending files are verified oldest first, and no new file is
   started once there are enough messages to show or the time budget runs out (11 seconds

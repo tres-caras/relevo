@@ -757,7 +757,9 @@ class TestVolume(World):
         self.assertIn("up to 7 more messages waiting: read them with /relevo:inbox", out["systemMessage"])
         self.assertIn("not shown here; your user can read them with /relevo:inbox", self.context(out))
         self.assertIsNone(self.hook("bob", HOOK_PROMPT))           # no batch on every prompt
-        self.assertIsNone(self.hook("bob"))
+        out = self.hook("bob")                                     # a new session: reminded, to the person only
+        self.assertEqual(self.context(out), "")
+        self.assertIn("up to 7 messages waiting for /relevo:inbox", out["systemMessage"])
         self.assertIn("up to 7 message(s) left for /relevo:inbox", self.cli("bob", "status").stdout)
         self.send("alice", "bob", "later\n")                       # a new one still arrives by itself
         out = self.hook("bob")
@@ -768,6 +770,36 @@ class TestVolume(World):
         self.assertNotIn("waiting", inbox)
         self.assertNotIn("waiting", self.cli("bob", "status").stdout)
         self.assertIsNone(self.hook("bob"))
+
+    def test_47_the_waiting_reminder_repeats_to_the_person_only(self):
+        for i in range(7):
+            self.send("alice", "bob", "w%d\n" % i)
+        self.assertIn("up to 2 more messages waiting", self.hook("bob")["systemMessage"])
+        self.assertIsNone(self.hook("bob", HOOK_PROMPT))           # reminded a moment ago
+        path = self.tmp / "bob" / "state.json"
+        st = json.loads(path.read_text())
+        st["reminded_at"] -= 31 * 60                               # half an hour later, still throttled
+        path.write_text(json.dumps(st))
+        out = self.hook("bob", HOOK_PROMPT)
+        self.assertEqual(self.context(out), "")                    # never in the model's context
+        self.assertIn("up to 2 messages waiting for /relevo:inbox", out["systemMessage"])
+        self.assertIsNone(self.hook("bob", HOOK_PROMPT))
+        out = self.hook("bob")                                     # every new session
+        self.assertEqual(self.context(out), "")
+        self.assertIn("up to 2 messages waiting for /relevo:inbox", out["systemMessage"])
+
+    def test_48_waiting_messages_that_expire_are_recorded_and_not_counted(self):
+        for i in range(7):                                         # 3,000 characters: 2 fit in one hook run
+            self.send("alice", "bob", "x" * 3000 + "\nv%d\n" % i)
+        out = self.hook("bob")
+        self.assertIn("up to 5 more messages waiting", out["systemMessage"])
+        mod = load_module()
+        later = time.time() + 8 * 86400                            # past their 7 days
+        with mock.patch.object(mod, "now_ts", lambda: later):
+            out = self.hook_inproc(mod, "bob")
+        self.assertNotIn("waiting", (out or {}).get("systemMessage", ""))
+        self.assertNotIn("waiting", self.cli("bob", "status").stdout)
+        self.assertEqual(len(re.findall(r"^\S+  expired ", self.log("bob"), re.M)), 5)
 
     def test_33_inbox_reads_twenty_at_a_time(self):
         for i in range(23):
