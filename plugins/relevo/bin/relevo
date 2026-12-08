@@ -62,6 +62,8 @@ GIT_BASE = [
 ]
 BATCH = True   # non-interactive: never let ssh prompt (init/trust/revoke turn this off)
 GIT_DEADLINE = None   # time.monotonic() by which every git call must end (set by hook and inbox)
+TROUBLE_SECONDS = 2.0  # at most this long for a file git failed on before
+EMITTED = False       # the hook's JSON went out: never print a second object after it
 
 # Reading and verifying the mailbox never uses git config from the user or the environment.
 # A project's Claude Code settings can set environment variables for hooks, and git reads
@@ -574,6 +576,19 @@ class Result:
         self.present = set()  # every id in inbox/<me>/ at this tip
 
 
+def verify_bounded(ctx, rel, mode, blob, seconds):
+    """verify_entry, with every git call ending within `seconds` (None: no extra bound)."""
+    global GIT_DEADLINE
+    saved = GIT_DEADLINE
+    if seconds is not None:
+        cap = time.monotonic() + seconds
+        GIT_DEADLINE = cap if saved is None else min(saved, cap)
+    try:
+        return verify_entry(ctx, rel, mode, blob)
+    finally:
+        GIT_DEADLINE = saved
+
+
 def record(state, key, status, sender, reason, now, **extra):
     rec = {"status": status, "sender": sender, "reason": reason, "at": iso(now)}
     rec.update(extra)
@@ -730,7 +745,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         try:
             if otype != "blob":
                 raise Reject("not a regular file (%s)" % otype)
-            msg = verify_entry(ctx, rel, mode, blob)
+            msg = verify_bounded(ctx, rel, mode, blob, TROUBLE_SECONDS if key in trouble else None)
         except GitError:
             # git failed, or ran out of time, on this file: not verified, so not recorded.
             # It is tried again next time, after the others.
@@ -817,8 +832,10 @@ def emit(event, context, message):
     if message:
         out["systemMessage"] = message[:10000]
     if out:
+        global EMITTED
         print(json.dumps(out))
         sys.stdout.flush()   # raises here, before anything is recorded, if nobody reads it
+        EMITTED = True
 
 
 def summarize_senders(msgs):
@@ -839,9 +856,10 @@ def summarize_senders(msgs):
 # ------------------------------------------------------------------------- the hook
 
 def cmd_hook(args):
-    global GIT_DEADLINE
+    global GIT_DEADLINE, EMITTED
     start = time.monotonic()
     GIT_DEADLINE = start + HOOK_HARD
+    EMITTED = False
     event = "SessionStart"
     try:
         try:
@@ -857,7 +875,8 @@ def cmd_hook(args):
         hook_run(cfg, event, start)
     except Exception as e:   # a hook must never break the session
         try:
-            emit(event, None, "Relevo: internal error (%s); nothing delivered." % type(e).__name__)
+            if not EMITTED:   # Claude Code reads one JSON object; what went out stands
+                emit(event, None, "Relevo: internal error (%s); nothing delivered." % type(e).__name__)
         except Exception:
             pass
     finally:
@@ -916,7 +935,9 @@ def hook_run(cfg, event, start=None):
                 break
             shown.append(m)
             used += 400 if notice else block_len(m)
-        more = more_waiting(len(pending) - len(shown), res.unchecked)
+        # Files git failed on are tried again at the next fetch, not on every prompt.
+        retry = [k for k in res.unchecked_keys if k not in state.get("trouble", [])]
+        more = more_waiting(len(pending) - len(shown), len(retry))
         # More than HOOK_MAX_MESSAGES waiting: show the oldest ones and leave the rest for
         # /relevo:inbox, instead of adding a batch to every prompt. Only a marker: nothing
         # is recorded as verified, and /relevo:inbox verifies each one before showing it.
@@ -936,9 +957,12 @@ def hook_run(cfg, event, start=None):
         # here. Rejected, held and expired ones are recorded and stop counting as waiting.
         unknown = set(k for k in state["for_inbox"] if k not in waiting)
         if unknown and time.monotonic() < start + HOOK_BUDGET:
-            res2 = check_mailbox(cfg, state, tip, now, keys=unknown,
-                                 deadline=min(start + HOOK_BUDGET, time.monotonic() + LEARN_SECONDS))
-            if not res2.blocked:
+            try:   # extra work: if it fails, the delivery above still goes out
+                res2 = check_mailbox(cfg, state, tip, now, keys=unknown,
+                                     deadline=min(start + HOOK_BUDGET, time.monotonic() + LEARN_SECONDS))
+            except Exception:
+                res2 = None
+            if res2 is not None and not res2.blocked:
                 for m in res2.accepted:
                     waiting[m["id"]] = [m["expires_ts"], m["signer"]]
                 res.rejected += res2.rejected
@@ -1044,6 +1068,7 @@ def cmd_inbox(args):
     global GIT_DEADLINE
     start = time.monotonic()
     GIT_DEADLINE = start + INBOX_HARD
+    printed = False
     try:
         cfg = Cfg().load()
         lock = Lock(cfg)
@@ -1057,9 +1082,11 @@ def cmd_inbox(args):
             except Fail as e:
                 return say_inbox(args, "Relevo could not check the mailbox (%s). Nothing delivered." % e)
             state["last_attempt"] = state["last_fetch"] = now
+            # The budget counts from here, so a slow fetch does not use it up.
+            deadline = time.monotonic() + INBOX_BUDGET
+            GIT_DEADLINE = deadline + (INBOX_HARD - INBOX_BUDGET)
             notes = history_note(cfg, state, tip)
-            res = check_mailbox(cfg, state, tip, now, limit=INBOX_MAX_MESSAGES,
-                                deadline=start + INBOX_BUDGET)
+            res = check_mailbox(cfg, state, tip, now, limit=INBOX_MAX_MESSAGES, deadline=deadline)
             if res.blocked:
                 save_state(cfg, state)
                 return say_inbox(args, "Relevo: %s" % res.blocked)
@@ -1103,6 +1130,7 @@ def cmd_inbox(args):
                 out += ["Note: %s." % n for n in notes]
             print("\n".join(out))
             sys.stdout.flush()   # raises here, before anything is recorded, if nobody reads it
+            printed = True
             # Recorded only once the output went out (see hook_run).
             for m in shown:
                 record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=True)
@@ -1114,7 +1142,11 @@ def cmd_inbox(args):
         finally:
             lock.release()
     except Exception as e:
-        say_inbox(args, "Relevo could not check the mailbox (%s)." % (str(e) if isinstance(e, Fail) else type(e).__name__))
+        why = str(e) if isinstance(e, Fail) else type(e).__name__
+        if not printed:
+            say_inbox(args, "Relevo could not check the mailbox (%s)." % why)
+        elif not args.json:   # a second JSON object would break the first
+            print("Relevo could not record these as read (%s); they may be shown again." % why)
     finally:
         GIT_DEADLINE = None
     return 0

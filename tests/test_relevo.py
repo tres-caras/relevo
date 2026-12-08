@@ -981,6 +981,54 @@ class TestVolume(World):
         self.assertNotIn(broken, seen)                             # not verified, so not recorded
         self.assertIn("broken", self.context(self.hook_inproc(mod, "bob")))   # git works again
 
+    def test_50_learning_when_waiting_ones_expire_cannot_cost_the_delivery(self):
+        for i in range(7):
+            self.send("alice", "bob", "e%d\n" % i)
+        mod = load_module()
+        real = mod.check_mailbox
+
+        def learning_fails(*a, **kw):
+            if kw.get("keys") is not None:
+                raise mod.GitError("git ls-tree timed out")
+            return real(*a, **kw)
+        with mock.patch.object(mod, "check_mailbox", learning_fails):
+            out = self.hook_inproc(mod, "bob")
+        self.assertEqual(self.bodies(self.context(out), "e"), ["e0", "e1", "e2", "e3", "e4"])
+
+    def test_51_a_file_git_keeps_failing_on_is_not_retried_on_every_prompt(self):
+        broken = self.send("alice", "bob", "broken\n")
+        self.send("alice", "bob", "fine\n")
+        mod = load_module()
+        run, _ = self.stuck_on(broken, "fail")
+        with mock.patch.object(mod.subprocess, "run", run):
+            out = self.hook_inproc(mod, "bob")
+            self.assertIn("fine", self.context(out))
+            self.assertNotIn("next prompts", out["systemMessage"] if out else "")
+            self.assertIsNone(self.hook_inproc(mod, "bob", HOOK_PROMPT))   # inside the poll window
+
+    def test_52_one_json_object_even_if_saving_fails_after_printing(self):
+        self.send("alice", "bob", "saved or not\n")
+        mod = load_module()
+        with mock.patch.object(mod, "save_state", side_effect=OSError("disk full")):
+            out = self.hook_inproc(mod, "bob")                     # parses as one JSON object
+        self.assertIn("saved or not", self.context(out))
+        self.assertNotIn("internal error", json.dumps(out))
+
+    def test_53_a_slow_fetch_does_not_use_up_the_inbox_budget(self):
+        for i in range(3):
+            self.send("alice", "bob", "f%d\n" % i)
+        mod = load_module()
+        real = mod.fetch_tip
+
+        def slow(cfg, timeout=30):
+            time.sleep(1.2)
+            return real(cfg, timeout=timeout)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env("bob"), clear=True), mock.patch.object(mod, "fetch_tip", slow), \
+                mock.patch.object(mod, "INBOX_BUDGET", 1.0), contextlib.redirect_stdout(out):
+            mod.cmd_inbox(mock.Mock(json=False))
+        self.assertEqual(self.bodies(out.getvalue(), "f"), ["f0", "f1", "f2"])
+
     def test_37_long_messages_whole_or_refused_never_cut_silently(self):
         p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"y" * 7001)
         self.assertNotEqual(p.returncode, 0)
