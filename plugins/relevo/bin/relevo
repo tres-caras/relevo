@@ -528,7 +528,7 @@ def record(state, key, status, sender, reason, now, **extra):
     state["seen"][key] = rec
 
 
-def check_mailbox(cfg, state, tip, now):
+def check_mailbox(cfg, state, tip, now, only=None):
     """Refresh revocations and effective signers, then verify every pending file in
     inbox/<me>/. Rejected/expired ids are recorded in `state`; accepted ones are returned
     and recorded by the caller once shown."""
@@ -594,8 +594,10 @@ def check_mailbox(cfg, state, tip, now):
         rel = name[len(prefix):]
         base = rel[:-3] if rel.endswith(".md") else rel
         key = base if ID_RE.fullmatch(base) else "bad:" + re.sub(r"[^A-Za-z0-9._/-]", "?", rel)[:80]
+        if only is not None and key != only:
+            continue
         rec = state["seen"].get(key)
-        if rec and not (rec["status"] == "held" or (rec["status"] == "accepted" and not rec.get("read"))):
+        if only is None and rec and not (rec["status"] == "held" or (rec["status"] == "accepted" and not rec.get("read"))):
             continue
         try:
             if otype != "blob":
@@ -1086,6 +1088,71 @@ def cmd_revoke(args):
     return 0
 
 
+def cmd_set(args):
+    require_tty("set")   # it changes what reaches the model: a human step
+    cfg = Cfg().load()
+    if args.key == "delivery":
+        if args.value not in ("full", "notice"):
+            raise Fail("delivery must be full or notice")
+        value = args.value
+    else:
+        if not re.fullmatch(r"\d{1,4}", args.value) or not 15 <= int(args.value) <= 3600:
+            raise Fail("poll_seconds must be a number from 15 to 3600")
+        value = int(args.value)
+    data = dict(cfg.data)
+    data[args.key] = value
+    atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
+    print("%s = %s" % (args.key, value))
+    return 0
+
+
+def cmd_show(args):
+    """Re-verify one message against the current state and print it framed like inbox.
+    Fail closed: if the fetch fails, nothing is printed. Exits 0 (it may run from a skill)."""
+    try:
+        cfg = Cfg().load()
+        lock = Lock(cfg)
+        if not lock.acquire():
+            print("Relevo is busy in another session; try again in a moment.")
+            return 0
+        try:
+            state = load_state(cfg)
+            if not ID_RE.fullmatch(args.id):
+                print("not found")
+                return 0
+            rec = state["seen"].get(args.id)
+            if not rec:
+                print("not found")
+                return 0
+            if rec["status"] in ("rejected", "expired"):
+                print("That message was %s and is never shown." % rec["status"])
+                return 0
+            try:
+                tip = fetch_tip(cfg, timeout=30)
+            except Fail as e:
+                print("Relevo could not check the mailbox (%s). Nothing shown." % e)
+                return 0
+            res = check_mailbox(cfg, state, tip, now_ts(), only=args.id)
+            save_state(cfg, state)
+            if res.blocked:
+                print("Relevo: %s" % res.blocked)
+            elif res.accepted:
+                print(frame(res.accepted, 1, 0))
+            elif res.held:
+                print("Held: " + HELD_REASON)
+            elif res.expired:
+                print("That message has expired and is not shown.")
+            elif res.rejected:
+                print("That message no longer passes verification (%s); not shown." % res.rejected[0][1])
+            else:
+                print("not found")
+        finally:
+            lock.release()
+    except Exception as e:
+        print("Relevo could not show the message (%s)." % (str(e) if isinstance(e, Fail) else type(e).__name__))
+    return 0
+
+
 # ------------------------------------------------------------------ informational
 
 def cmd_line(args):
@@ -1144,12 +1211,14 @@ def cmd_log(args):
                                           "  (%s)" % rec["reason"] if rec.get("reason") else ""))
     if not st["seen"]:
         print("nothing recorded yet")
+    else:
+        print("Use `relevo show <id>` to read an accepted message again.")
     return 0
 
 
 # ---------------------------------------------------------------------------- guard
 
-SUBCMD = re.compile(r"""(?<![\w-])relevo["']?\s+["']?(send|init|trust|revoke)["']?(?![\w-])""")
+SUBCMD = re.compile(r"""(?<![\w-])relevo["']?\s+["']?(send|init|trust|revoke|set)["']?(?![\w-])""")
 
 
 def strip_send_heredoc(cmd):
@@ -1175,8 +1244,10 @@ def cmd_guard(args):
         if not isinstance(cmd, str):
             return 0
         kinds = set(SUBCMD.findall(strip_send_heredoc(cmd)))
-        if kinds & {"init", "trust", "revoke"}:
-            decision, why = "deny", "relevo init/trust/revoke are human steps: run it yourself in a terminal."
+        if kinds & {"init", "trust", "revoke", "set"}:
+            # "ask", not "deny": the TTY check in the command is the real stop, and a deny
+            # would hit harmless commands that merely mention these words (git commit, grep).
+            decision, why = "ask", "relevo init/trust/revoke/set are meant to be run by you in a terminal."
         elif "send" in kinds:
             decision, why = "ask", "This will send a message to another person through the Relevo mailbox."
         else:
@@ -1217,6 +1288,13 @@ def build_parser():
     s.add_argument("principal", nargs="?")
     s.add_argument("--key")
     s.set_defaults(func=cmd_revoke)
+    s = sub.add_parser("show", help="read one accepted message again")
+    s.add_argument("id")
+    s.set_defaults(func=cmd_show)
+    s = sub.add_parser("set", help="change delivery or poll_seconds (human, TTY)")
+    s.add_argument("key", choices=["delivery", "poll_seconds"])
+    s.add_argument("value")
+    s.set_defaults(func=cmd_set)
     sub.add_parser("status").set_defaults(func=cmd_status)
     sub.add_parser("log").set_defaults(func=cmd_log)
     s = sub.add_parser("line", help="print your allowed_signers line")

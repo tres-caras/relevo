@@ -92,7 +92,7 @@ plugin's own check.
 {
   "permissions": {
     "deny": ["Edit(~/.relevo/**)"],
-    "ask": ["Bash(*relevo send*)"]
+    "ask": ["Bash(*relevo* send *)"]
   }
 }
 ```

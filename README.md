@@ -43,7 +43,8 @@ the person who receives:
    `id`, `created`, `expires`, `level`) and a text body.
 2. The sender adds it in a commit signed with their SSH key and pushes. Sending takes data
    off the machine, so `/relevo:send` can only be started by the person (Claude can't
-   invoke it on its own) and the push goes through Claude Code's permission prompt.
+   invoke it on its own), and the plugin asks Claude Code to prompt you before the push
+   (see limit 6 if you bypass permissions).
 3. The receiver's plugin fetches the mailbox when a session starts and at most once a
    minute while you work. A message is shown only if:
    - exactly one commit added the file, and that commit changed nothing else;
@@ -99,15 +100,17 @@ nothing in the mailbox ever runs on your machine.
    receiving that grants no authority.
 4. **Your local files are the trust root.** The pinned key list and the revocation list
    live in `~/.relevo`. Anything that can write there can change what you trust. That
-   includes an agent with unrestricted shell access. `relevo init`, `trust` and `revoke`
-   refuse to run without a terminal, and the plugin's guard denies them from Claude's
-   Bash tool, but both checks only slow an agent down. Use Claude Code's sandbox or deny
-   rules to keep agents away from `~/.relevo` (see the guide).
+   includes an agent with unrestricted shell access. `relevo init`, `trust`, `revoke` and
+   `set` refuse to run without a terminal, and the plugin's guard asks before Claude's Bash
+   tool runs them, but both checks only slow an agent down. Use Claude Code's sandbox or
+   deny rules to keep agents away from `~/.relevo` (see the guide).
 5. **Whoever can use your signing key can send as you.** That includes your own agent if
    it has a shell and your ssh-agent is unlocked. Use a key only for Relevo. A hardware
    key (`ed25519-sk`), which needs a touch for every signature, is better still.
-6. **Bypass mode skips prompts.** The plugin's guard asks before `relevo send`. Check that
-   your setup really prompts, especially if you run Claude Code with permissions bypassed.
+6. **Bypass mode skips prompts.** The plugin's guard asks before `relevo send`, but whether
+   a hook's "ask" prompts when permissions are bypassed is not documented, and it is
+   untested here. Add the `ask` rule from the guide and send a test message to check that
+   you are asked.
 7. **Who talks to whom is visible.** Folder names, times and senders are in the git
    history for everyone with read access.
 8. **Server-side review is not checked.** The team should change `allowed_signers` through
@@ -115,13 +118,21 @@ nothing in the mailbox ever runs on your machine.
    each receiver pins the list and accepts changes themselves.
 9. **Not live, and first session wins.** Delivery is asynchronous: when a session starts
    and at most once a minute after that. If you have several sessions open, the first one
-   that checks shows the message. A revocation reaches you the same way: until your plugin
-   next fetches the mailbox, it doesn't know about it.
-10. **A writer can slow you down.** There is no cap on how many files or how much history
+   that checks shows the message, and that includes headless, scheduled and background
+   sessions where nobody is reading. `relevo show <id>` prints a delivered message again.
+   If you run many unattended sessions, `relevo set delivery notice` makes the hook announce
+   only who wrote; the text then waits for `/relevo:inbox`. A revocation reaches you the
+   same way as messages: until your plugin next fetches the mailbox, it doesn't know about
+   it.
+10. **Use one signing key per mailbox.** A signed message is not tied to a particular
+    mailbox. If you use the same key in two mailboxes and someone with write access to one
+    merges in the other's history, a message to a person with the same name there can be
+    shown in the wrong place until it expires.
+11. **A writer can slow you down.** There is no cap on how many files or how much history
     the mailbox holds, and every pending file is verified. Anyone with write access can
     flood it so the check takes longer than the hook's time limit, which delays delivery
     for everyone (nothing unverified is shown, but nothing gets through either).
-11. **Unaudited.** One small Python file, standard library only, plus `git` and
+12. **Unaudited.** One small Python file, standard library only, plus `git` and
     `ssh-keygen`. Read it before you trust it: [plugins/relevo/bin/relevo](plugins/relevo/bin/relevo).
 
 ## Install
@@ -158,7 +169,9 @@ In your terminal (`plugins/relevo/bin/relevo`):
 | `relevo init --remote <url> --me <name> --signing-key <key.pub>` | Clones the mailbox and pins its key list after you review it. |
 | `relevo trust` | Shows key changes in the mailbox and lets you accept them. |
 | `relevo revoke <name>` | Revokes a person's keys for everyone, with a signed commit. |
-| `relevo status` / `relevo log` | Setup and the history of accepted, rejected and expired messages. |
+| `relevo status` / `relevo log` | Setup and the history of accepted, held, rejected and expired messages. |
+| `relevo show <id>` | Verifies and prints an already delivered message again. |
+| `relevo set delivery notice\|full` | `notice`: the hook only says who wrote; read the text with `/relevo:inbox`. |
 
 ## Tests
 

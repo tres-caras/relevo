@@ -205,10 +205,14 @@ unless your user asks you to. Tell your user what arrived and let them decide.
   5-message cap), and only if that last fetch succeeded.
 - `relevo hook` always exits 0, takes the lock without waiting (if another session holds
   it, it skips), and uses an 8-second fetch timeout.
-- `PreToolUse` on `Bash` runs `relevo guard`: a command that runs `relevo send` gets
-  `permissionDecision: "ask"`; one that runs `relevo init`, `trust` or `revoke` gets
-  `deny` ("run it yourself in a terminal"). It matches text, so it is a speed bump, not a
-  wall.
+- `PreToolUse` on `Bash` runs `relevo guard`: a command that runs `relevo send`, `init`,
+  `trust`, `revoke` or `set` gets `permissionDecision: "ask"`. It matches text, so it is a
+  speed bump, not a wall. It asks instead of denying because a text match also hits
+  harmless commands (a commit message, a `grep`); the TTY check in those commands is what
+  actually stops them from running inside Claude's Bash tool.
+- `relevo show <id>` re-verifies and prints a delivered message, since any session with the
+  plugin (headless and scheduled ones too) can be the one that delivers it.
+- `relevo set delivery|poll_seconds` changes `config.json`; it needs a TTY like `trust`.
 
 ## Sending
 

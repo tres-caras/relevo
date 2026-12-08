@@ -462,6 +462,59 @@ class TestReviewFixes(World):
         self.assertEqual(self.context(self.hook("bob")).count("<relevo-message-"), 1)
 
 
+class TestShowAndSet(World):
+    def test_28_show_rereads_an_accepted_message(self):
+        mid = self.send("alice", "bob", "read me twice\n")
+        self.assertIn("read me twice", self.context(self.hook("bob")))   # "delivered" by a session
+        self.assertIsNone(self.hook("bob"))
+        out = self.cli("bob", "show", mid)
+        self.assertEqual(out.returncode, 0)
+        self.assertIn("read me twice", out.stdout)
+        self.assertIn('from="alice"', out.stdout)
+        self.assertIn("relevo show", self.cli("bob", "log").stdout)
+        self.assertIn("not found", self.cli("bob", "show", "20260101T000000Z-0123456789abcdef").stdout)
+        self.assertIn("not found", self.cli("bob", "show", "../x").stdout)
+
+    def test_29_show_never_prints_rejected_and_fails_closed(self):
+        bad = self.put("mallory", "bob", "mallory", body="held text\n")
+        forged = self.put("alice", "bob", None, body="unsigned text\n")
+        self.hook("bob")
+        out = self.cli("bob", "show", forged).stdout
+        self.assertNotIn("unsigned text", out)
+        self.assertIn("never shown", out)
+        self.assertNotIn("held text", self.cli("bob", "show", bad).stdout)
+        good = self.send("alice", "bob", "fine\n")
+        self.hook("bob")
+        moved = self.tmp / "remote-moved.git"
+        os.rename(str(self.remote), str(moved))
+        out = self.cli("bob", "show", good).stdout
+        self.assertNotIn("fine", out)
+        self.assertIn("Nothing shown", out)
+        os.rename(str(moved), str(self.remote))
+        self.assertIn("fine", self.cli("bob", "show", good).stdout)
+
+    def test_30_show_refuses_after_revocation(self):
+        mid = self.send("carol", "bob", "carol text\n")
+        self.hook("bob")
+        rc, out = self.run_tty("alice", ["revoke", "carol"], "revoke")
+        self.assertEqual(rc, 0, out)
+        shown = self.cli("bob", "show", mid).stdout
+        self.assertNotIn("carol text", shown)
+        self.assertIn("no longer passes", shown)
+
+    def test_31_set_needs_tty_and_validates(self):
+        cfgfile = self.tmp / "bob" / "config.json"
+        rc, out = self.run_tty("bob", ["set", "delivery", "notice"], "")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(cfgfile.read_text())["delivery"], "notice")
+        rc, out = self.run_tty("bob", ["set", "poll_seconds", "120"], "")
+        self.assertEqual(json.loads(cfgfile.read_text())["poll_seconds"], 120)
+        for bad in (["delivery", "loud"], ["poll_seconds", "5"], ["poll_seconds", "9999"], ["poll_seconds", "x"]):
+            rc, out = self.run_tty("bob", ["set"] + bad, "")
+            self.assertNotEqual(rc, 0)
+        self.assertEqual(json.loads(cfgfile.read_text())["poll_seconds"], 120)
+
+
 class TestGuardAndSending(World):
     def guard(self, command):
         data = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
@@ -473,9 +526,10 @@ class TestGuardAndSending(World):
         send = "\"/p/relevo/bin/relevo\" send --to bob --level notify <<'RELEVO_EOF'\nhi\nRELEVO_EOF"
         self.assertEqual(self.guard(send), "ask")
         self.assertEqual(self.guard("/x/bin/relevo send --to a --level notify"), "ask")
-        self.assertEqual(self.guard("relevo trust"), "deny")
-        self.assertEqual(self.guard("relevo revoke carol"), "deny")
-        self.assertEqual(self.guard("cd x && relevo init --remote y"), "deny")
+        self.assertEqual(self.guard("relevo trust"), "ask")
+        self.assertEqual(self.guard("relevo revoke carol"), "ask")
+        self.assertEqual(self.guard("relevo set delivery notice"), "ask")
+        self.assertEqual(self.guard("cd x && relevo init --remote y"), "ask")
         self.assertIsNone(self.guard("git status"))
         # message text that mentions a command is not a command
         self.assertEqual(self.guard(send.replace("hi", "please run relevo trust")), "ask")
@@ -550,7 +604,7 @@ class TestGuardAndSending(World):
         self.assertEqual(self.git(self.remote, "rev-parse", "main"), before)
 
     def test_21_trust_steps_refuse_without_tty(self):
-        for args in (["trust"], ["revoke", "carol"],
+        for args in (["trust"], ["revoke", "carol"], ["set", "delivery", "notice"],
                      ["init", "--remote", str(self.remote), "--me", "dave", "--signing-key", self.keys["alice"]]):
             p = self.cli("bob", *args, input=b"trust\nrevoke\n")
             self.assertNotEqual(p.returncode, 0)
