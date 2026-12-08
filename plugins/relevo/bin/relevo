@@ -57,6 +57,28 @@ GIT_BASE = [
 ]
 BATCH = True   # non-interactive: never let ssh prompt (init/trust/revoke turn this off)
 
+# Reading and verifying the mailbox never uses git config from the user or the environment.
+# A project's Claude Code settings can set environment variables for hooks, and git reads
+# config from GIT_CONFIG_COUNT/KEY_n/VALUE_n, GIT_CONFIG_PARAMETERS and the global file: one
+# line there (gpg.ssh.program, gpg.program) is enough to swap the signature checker for a
+# script that says "good signature". So those reads drop that environment, skip the global
+# and system files, and pin the checkers: ssh-keygen from PATH for SSH signatures, a program
+# that does not exist for OpenPGP and X.509 (Relevo only accepts SSH signatures). fetch,
+# push, clone and signing keep the user's config: they need its ssh and signing settings.
+# Relevo trusts the git and ssh-keygen it finds on PATH; whoever can change PATH can replace
+# either one, and that is outside what this protects.
+GIT_ENV_DROP = ("GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_SYSTEM",
+                "GIT_CONFIG_GLOBAL", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE",
+                "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE")
+NO_PROGRAM = "/nonexistent/relevo-accepts-only-ssh-signatures"
+SSH_ARMOR = b"-----BEGIN SSH SIGNATURE-----"
+
+
+def verifier_pins():
+    keygen = shutil.which("ssh-keygen") or NO_PROGRAM
+    return ["gpg.ssh.program=" + keygen, "gpg.program=" + NO_PROGRAM,
+            "gpg.openpgp.program=" + NO_PROGRAM, "gpg.x509.program=" + NO_PROGRAM]
+
 
 class Fail(Exception):
     """A user-facing error."""
@@ -136,10 +158,12 @@ def atomic_write(path, data, mode=0o600):
 
 
 def run_git(args, git_dir=None, cfg=(), input=None, timeout=30, env_extra=None,
-            check=True, binary=False):
-    """Run git with the safety flags. Returns stdout (str, or bytes if binary)."""
+            check=True, binary=False, user_config=False):
+    """Run git with the safety flags. Returns stdout (str, or bytes if binary).
+    user_config=False (the default, for every read of the mailbox): no git config from the
+    user or the environment, and the signature checkers pinned (see GIT_ENV_DROP)."""
     cmd = ["git"] + GIT_BASE
-    for c in cfg:
+    for c in list(cfg) + ([] if user_config else verifier_pins()):
         cmd += ["-c", c]
     if git_dir is not None:
         cmd += ["--git-dir", str(git_dir)]
@@ -147,6 +171,11 @@ def run_git(args, git_dir=None, cfg=(), input=None, timeout=30, env_extra=None,
     env = os.environ.copy()
     for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"):
         env.pop(k, None)
+    if not user_config:
+        for k in list(env):
+            if k in GIT_ENV_DROP or k.startswith("GIT_CONFIG_KEY_") or k.startswith("GIT_CONFIG_VALUE_"):
+                del env[k]
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1")
     env["GIT_TERMINAL_PROMPT"] = "0"
     if BATCH and "GIT_SSH_COMMAND" not in env and "GIT_SSH" not in env:
         env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
@@ -353,7 +382,7 @@ def refspec(branch):
 def fetch_tip(cfg, timeout=30):
     """Fetch the mailbox branch (forced refspec) and return the tip sha. Raises GitError."""
     run_git(["fetch", "--no-tags", "--quiet", "origin", refspec(cfg["branch"])],
-            git_dir=cfg.mailbox, timeout=timeout)
+            git_dir=cfg.mailbox, timeout=timeout, user_config=True)
     return local_tip(cfg)
 
 
@@ -475,7 +504,13 @@ def verify_entry(ctx, rel, mode, blob):
     # 4. the blob at the tip is the blob that commit added
     if run_git(["rev-parse", "%s:%s" % (c, path)], git_dir=mb).strip() != blob:
         raise Reject("file differs from the signed commit")
-    # 5. signature, checked by git against the effective signers + the revocation file
+    # 5. signature, checked by git against the effective signers + the revocation file.
+    # git picks the checker from the signature's armor, not from gpg.format: anything but an
+    # SSH signature is refused here, before git runs a checker for it.
+    raw = run_git(["cat-file", "commit", c], git_dir=mb, binary=True) or b""
+    for line in raw.split(b"\n\n", 1)[0].split(b"\n"):
+        if line.startswith((b"gpgsig ", b"gpgsig-sha256 ")) and line.split(b" ", 1)[1].strip() != SSH_ARMOR:
+            raise Reject("not an SSH signature")
     out = run_git(["log", "-1", "--format=%G?%x00%GS%x00%GF", c], git_dir=mb, cfg=[
         "gpg.ssh.allowedSignersFile=%s" % ctx.cfg.effective,
         "gpg.ssh.revocationFile=%s" % ctx.cfg.revoked]).rstrip("\n").split("\0")
@@ -590,6 +625,9 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
             local = merged
     revoked = set(local)
     revoked_fps = set(fingerprint(b) for t, b in revoked)
+    if not shutil.which("ssh-keygen"):
+        res.blocked = "ssh-keygen is not on PATH, so no signature can be checked; nothing delivered"
+        return res
     if not cfg.pinned.is_file():
         res.blocked = "pinned signers file is missing; nothing delivered (run `relevo init` again)"
         return res
@@ -1009,7 +1047,7 @@ def build_commit(cfg, tip, files, message):
         tree = run_git(["write-tree"], git_dir=mb, env_extra=env).strip()
         try:
             return run_git(["commit-tree", "-S", "-p", tip, "-m", message, tree], git_dir=mb,
-                           cfg=["user.signingkey=%s" % key], env_extra=env).strip()
+                           cfg=["user.signingkey=%s" % key], env_extra=env, user_config=True).strip()
         except GitError as e:
             raise Fail("could not sign the commit with %s (%s)" % (key, shown(e)))
 
@@ -1025,7 +1063,7 @@ def publish(cfg, make_files, message, attempts=5):
             files = make_files(tip)
             commit = build_commit(cfg, tip, files, message)
             run_git(["push", "--quiet", "origin", "%s:refs/heads/%s" % (commit, cfg["branch"])],
-                    git_dir=cfg.mailbox, timeout=60)
+                    git_dir=cfg.mailbox, timeout=60, user_config=True)
             return commit, n
         except GitError as e:
             last = e
@@ -1119,7 +1157,8 @@ def cmd_init(args):
         raise Fail("Relevo is already set up in %s; remove it to start over" % cfg.home)
     cfg.home.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        run_git(["clone", "--bare", "--no-tags", "--", args.remote, str(cfg.mailbox)], timeout=120)
+        run_git(["clone", "--bare", "--no-tags", "--", args.remote, str(cfg.mailbox)], timeout=120,
+                user_config=True)
         run_git(["config", "remote.origin.fetch", refspec(args.branch)], git_dir=cfg.mailbox)
         cfg.data = {"remote": args.remote, "me": args.me, "signing_key": key, "branch": args.branch,
                     "delivery": "full", "poll_seconds": 60}

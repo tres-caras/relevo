@@ -428,6 +428,78 @@ class TestReviewFixes(World):
         self.assertIn(b"IGNORE", run(["send", "--to", "alice", "--level", "notify"],
                                      {"RELEVO_DEBUG": "1"}, b"x\n").stderr)
 
+    def stub(self, name, body):
+        p = self.tmp / name
+        p.write_text("#!/bin/sh\ncat >/dev/null\n" + body)
+        p.chmod(0o755)
+        return str(p)
+
+    def hook_env(self, person, extra):
+        p = subprocess.run([CLI, "hook"], input=HOOK_START.encode(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=dict(self.env(person), **extra))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.decode()
+
+    def status_of(self, person, mid):
+        line = [l for l in self.log(person).splitlines() if mid in l]
+        return line[0] if line else ""
+
+    def test_39_a_verifier_from_the_environment_is_not_used(self):
+        # The environment (a project's settings "env", a shell profile) can carry git config.
+        # A fake ssh-keygen that says "good signature by alice" must not make Mallory's
+        # message pass as Alice's.
+        good = 'Good "git" signature for alice with ED25519 key %s\n' % self.fingerprint("alice")
+        fake = self.stub("fake-ssh-keygen", 'case "$*" in *find-principals*) echo alice;; '
+                                            '*) printf \'%s\';; esac\nexit 0\n' % good)
+        mid = self.put("alice", "bob", "mallory", body="forged by mallory\n")
+        out = self.hook_env("bob", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "gpg.ssh.program",
+                                    "GIT_CONFIG_VALUE_0": fake})
+        self.assertNotIn("forged by mallory", out)
+        self.assertIn("held", self.status_of("bob", mid))
+
+    def test_40_a_pgp_signature_never_passes(self):
+        # git picks the verifier from the signature's armor, not from gpg.format: a commit
+        # with a PGP signature goes to gpg.program. A fake one that answers with Alice's name
+        # and her SSH fingerprint must not get the message accepted.
+        fp = self.fingerprint("alice")
+        fake = self.stub("fake-gpg", "printf '[GNUPG:] NEWSIG\\n[GNUPG:] GOODSIG 0123456789ABCDEF alice\\n"
+                                     "[GNUPG:] VALIDSIG %s 2026-01-01 1700000000 0 4 0 22 8 01 %s\\n"
+                                     "[GNUPG:] TRUST_ULTIMATE 0 pgp\\n'\nexit 0\n" % (fp, fp))
+        mid, data = message("alice", "bob", body="pgp forged\n")
+        c = self.forge({"inbox/bob/%s.md" % mid: ("100644", data)}, push=False)
+        raw = self.git(self.scratch, "cat-file", "commit", c)
+        head, _, rest = raw.partition("\n\n")
+        sig = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----"
+        signed = self.git(self.scratch, "hash-object", "-t", "commit", "-w", "--stdin",
+                          input=(head + "\n" + sig + "\n\n" + rest + "\n").encode())
+        self.git(self.scratch, "push", "-q", str(self.remote), "%s:refs/heads/main" % signed)
+        out = self.hook_env("bob", {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gpg.program",
+                                    "GIT_CONFIG_VALUE_0": fake, "GIT_CONFIG_KEY_1": "gpg.openpgp.program",
+                                    "GIT_CONFIG_VALUE_1": fake})
+        self.assertNotIn("pgp forged", out)
+        self.assertIn("rejected", self.status_of("bob", mid))
+
+    def test_41_reads_drop_git_config_from_the_environment(self):
+        mod = load_module()
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append((cmd, kw["env"]))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        hostile = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.x", "GIT_CONFIG_VALUE_0": "y",
+                   "GIT_CONFIG_PARAMETERS": "'core.y'='z'", "GIT_CONFIG_GLOBAL": str(self.tmp / "evil")}
+        with mock.patch.dict(os.environ, hostile), mock.patch.object(mod.subprocess, "run", fake_run):
+            mod.run_git(["ls-tree", "HEAD"], git_dir=self.tmp)
+            mod.run_git(["fetch", "origin"], git_dir=self.tmp, user_config=True)
+        (read_cmd, read_env), (fetch_cmd, fetch_env) = seen
+        for k in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_PARAMETERS"):
+            self.assertNotIn(k, read_env)
+            self.assertIn(k, fetch_env)
+        self.assertEqual(read_env["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(read_env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertTrue(any(c.startswith("gpg.ssh.program=/") for c in read_cmd))
+        self.assertFalse(any(c.startswith("gpg.ssh.program=") for c in fetch_cmd))
+
     def _revoked_blocks(self, files):
         self.send("alice", "bob", "must not arrive\n")
         self.forge(files, msg="odd revoked_keys")

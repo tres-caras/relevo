@@ -127,8 +127,10 @@ For each path under `inbox/<me>/` at the fetched tip whose id has not been seen:
    A commit that also touches `allowed_signers`, `revoked_keys` or another inbox is
    rejected.
 4. The blob at the tip equals the blob in that commit.
-5. `%G?` is exactly `G` when verified with the effective signers and the revocation file
-   passed explicitly (`-c gpg.format=ssh -c gpg.ssh.allowedSignersFile=...
+5. The commit carries an SSH signature (git picks the checker from the signature's armor,
+   not from `gpg.format`, so an OpenPGP or X.509 signature is rejected before git runs a
+   checker for it), and `%G?` is exactly `G` when verified with the effective signers and
+   the revocation file passed explicitly (`-c gpg.format=ssh -c gpg.ssh.allowedSignersFile=...
    -c gpg.ssh.revocationFile=...`). A revoked key (`B`, or a fingerprint in the list) is
    rejected for good. `U` (a valid signature from a key you don't trust yet) puts the
    message on hold (see below). `N`, `E` and anything else are rejections.
@@ -171,7 +173,17 @@ text is shown only by the human commands (`init`, `trust`, `revoke`) and with
 Git hygiene for every call on the receiver: the bare clone, `git fetch --no-tags` with a
 forced refspec into `refs/remotes/origin/<branch>`, `-c core.hooksPath=/dev/null`,
 `-c fetch.fsckObjects=true`, `-c transfer.fsckObjects=true`, blobs read with
-`git cat-file`. If the new tip does not descend from the last one, the history was
+`git cat-file`. Reading and verifying never use git config from the user or the
+environment: those calls drop `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`,
+`GIT_CONFIG_PARAMETERS` and the other config variables, skip the global and system files,
+and pin the checkers (`gpg.ssh.program` = the `ssh-keygen` on `PATH`, `gpg.program`,
+`gpg.openpgp.program` and `gpg.x509.program` = a program that does not exist). A project's
+Claude Code settings can set environment variables for hooks, and one config line there
+was enough to swap the signature checker for a script that says "good signature". `fetch`,
+`push`, `clone` and signing keep the user's config (they need its ssh and signing
+settings). Relevo trusts the `git` and `ssh-keygen` on `PATH`; whoever can change `PATH`
+can replace either one, and that is outside what this protects. If `ssh-keygen` is not on
+`PATH`, nothing is delivered. If the new tip does not descend from the last one, the history was
 rewritten: Relevo reports it and keeps verifying every message as usual. If the fetch
 fails, nothing is delivered (a stale copy cannot show recent revocations).
 
