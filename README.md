@@ -156,8 +156,10 @@ The plugin does nothing until you set up a mailbox with `relevo init`. To try it
 colleague, follow [docs/try-it-with-a-colleague.md](docs/try-it-with-a-colleague.md).
 
 **Requirements:** git 2.34 or later (SSH signing), OpenSSH with `ssh-keygen -Y`, Python 3.9
-or later. Tested on macOS with git 2.50, OpenSSH 10.2 and Python 3.14. Windows is not
-supported yet.
+or later. Tested on macOS with git 2.50, OpenSSH 10.2 and Python 3.14, with the mailbox
+both in a local folder and in a private GitHub repository over SSH. With GitHub, a send
+took about 5 seconds and a check about 3, and four sends started at the same moment all
+got through. Windows is not supported yet.
 
 ## Commands
 

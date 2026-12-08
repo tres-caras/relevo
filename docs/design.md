@@ -261,8 +261,11 @@ prompt. It runs `relevo send --to <p> --level <l>` with the body on stdin. `rele
 1. Validates recipient and level (`act` is refused) and the body size.
 2. Fetches, builds the commit with plumbing (temporary index, `git commit-tree -S` with
    `gpg.format=ssh` and the configured key) adding exactly one file, and pushes
-   `<commit>:refs/heads/<branch>`. On a rejected push it fetches and rebuilds, up to 3
-   times.
+   `<commit>:refs/heads/<branch>`. On a rejected push it fetches and rebuilds, up to 5
+   attempts, waiting a little longer each time, with jitter. Against GitHub one attempt
+   takes seconds, so writers that retry in step keep colliding: with 3 attempts and a
+   fixed short wait, one of three sends started in the same second failed. With the
+   growing wait, four at once all went through (the last on its 4th attempt).
 3. Commits use the name `relevo-<me>` and the email `<me>@relevo.invalid`: attribution comes
    from the signature, and no personal email lands in the mailbox history.
 
