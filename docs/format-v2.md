@@ -4,7 +4,7 @@
 follows [design.md](design.md) (v0.1), and the limits in the README are the ones that apply
 today. This is a proposal for review. It was corrected after a review by another agent
 (18 points, table in section 10). The feasibility tests for `wake` are in the appendix.
-A second, independent review found the format v2 rules a sound basis to implement. `wake`
+A later, independent review found the format v2 rules a sound basis to implement. `wake`
 is not ready yet: section 9 lists what has to be settled first.
 
 ## Contents
@@ -320,7 +320,7 @@ channel.
 
 - **It carries nothing trusted.** No text, no sender, no count. When it rings, Relevo
   fetches and verifies exactly as for a poll. A fake or repeated ring costs at most one
-  fetch, through the gate.
+  successful fetch, through the gate; failed attempts fall under the backoff.
 - **It can't ring too often.** There is a 10-second minimum between fetches it triggers.
   Rings that arrive close together collapse into one: only the ring file's mtime counts.
   When a fetch fails, the backoff above applies.
@@ -442,17 +442,19 @@ The watcher arms only when all of these hold:
      - the input's `permission_mode` is `default` or `plan`; a missing or unknown one
        blocks;
      - it gets `state.lock` within 2 seconds and can read and parse the state;
-     - the lease holds this nonce as its outstanding wake, for this session and the
-       current generation.
+     - `state.json` holds this nonce as the session's outstanding wake, written under the
+       lease generation that is current now.
 
      The mode check reads no state, so a busy lock or a broken `state.json` can't let a
      woken turn through in the wrong mode. When it can write, the hook clears the nonce,
      whether it allowed the turn or blocked it. A person who types the marker is blocked,
      which is the safe direction.
-   - **The nonce lasts until it is consumed.** The final transaction (below) writes it into
-     the lease as the outstanding wake. Only two things clear it: the woken turn's hook, or
-     the end of the lease (`SessionEnd`, a cancellation, a stale lease being replaced). A
-     woken turn that arrives after the lease ended finds no nonce and is blocked. While a
+   - **The nonce lasts until it is consumed.** The final transaction (below) writes it to
+     `state.json` with the session id and the lease generation. It stays outstanding until
+     the woken turn's hook clears it, or until the lease it was written under ends
+     (`SessionEnd`, a cancellation, a stale lease being replaced). A nonce from an older
+     generation no longer counts, so nothing has to be cleared then, and a woken turn that
+     arrives after the lease ended is blocked. While a
      nonce is outstanding, no new wake is authorized. So if the marker never reaches
      `UserPromptSubmit` (a delivery during a turn, below), or the hook couldn't write, that
      session gets that one wake and no more.
@@ -479,7 +481,9 @@ The watcher arms only when all of these hold:
 - **Cooldown.** At least 10 minutes between two wakes of the same session. Messages that
   arrive in between collapse into one notice.
 - **Wake budget.** At most 3 wakes per session, counted by session id. Nothing refills it
-  inside a session; a new session starts with a fresh one. Reading the inbox doesn't
+  inside a session; a new session starts with a fresh one. The count and the cooldown start
+  live in `state.json`, keyed by session id and apart from the lease, so a mode change or a
+  replaced lease doesn't reset them. They're kept for 7 days after the session's last hook. Reading the inbox doesn't
   refill it: `/relevo:inbox` runs the ordinary `relevo inbox`, which Claude can also run
   (the guard can be got around), so nothing would prove the person did it. A trusted signer
   who sends a steady stream can't keep Claude busy. Whether to add a refill the person
@@ -490,8 +494,8 @@ The watcher arms only when all of these hold:
 - **The lease belongs to the session, not to a hook.**
   - **What it holds.** `watch.lease` records the session id, the pid of that session's
     Claude Code process, a generation number, the permission mode, when it was last
-    renewed, whether that session's last hook was `UserPromptSubmit` or `Stop`, and the
-    outstanding wake nonce, if any.
+    renewed, and whether that session's last hook was `UserPromptSubmit` or `Stop`. It is
+    written only under `state.lock`, in short transactions.
   - **Renewal.** Every `UserPromptSubmit` and `Stop` of that session renews it, and so does
     the polling watcher on each cycle.
   - **When it's stale.** When that Claude Code process is gone, or the lease hasn't been
@@ -504,7 +508,7 @@ The watcher arms only when all of these hold:
   a live lease.
 - **Cancelling is scoped to the owner.** `SessionEnd`, or a mode change, removes the lease
   only when the session id and generation match. Another session can't cancel the owner.
-  Removing the lease drops its outstanding nonce too.
+  A nonce written under that lease stops counting (arming rule 3).
 - **Short lock transactions.** The watcher verifies outside `state.lock`, against the
   fetched tip as a fixed snapshot. Then it takes the lock briefly to check that the tip and
   the trust inputs it used are still current, and records the results. If they changed, it
@@ -553,9 +557,9 @@ before the exit. It checks again, against the state as it is now:
   about to announce are verified and not yet announced.
 
 If all of them hold, the same transaction marks the ids announced, takes one wake from the
-budget, starts the cooldown and writes the new nonce into the lease. Only then does the
-watcher release the lock, print the notice and exit 2. If any check fails, it writes nothing
-and doesn't wake. When the failed check can pass later (the session is busy, the cooldown is
+budget, starts the cooldown and records the new nonce with the lease generation. All of it
+goes to `state.json`; the lease is only read. Only then does the watcher release the lock,
+print the notice and exit 2. If any check fails, it writes nothing and doesn't wake. When the failed check can pass later (the session is busy, the cooldown is
 running), the watcher goes back to waiting, within its deadline; otherwise it exits 0.
 The state is written by atomic replace and committed before the exit, so a crash in between
 loses that notice (and, with the nonce left outstanding, the session's later wakes). It
@@ -564,7 +568,9 @@ never adds a wake.
 **Idle is best effort.** `UserPromptSubmit` marks the session busy in the lease and `Stop`
 marks it idle, and the final transaction wakes only an idle session. But `/compact` runs no
 `UserPromptSubmit` (Appendix A, Q3c), and a prompt can start between the check and the
-exit. In `-p`, a wake that finished during a turn entered that turn with no
+exit. The person's own `UserPromptSubmit` and `Stop` still skip when the lock is busy, so
+a busy mark or a mode recheck can be missed; the veto still checks the current mode on the
+woken turn. In `-p`, a wake that finished during a turn entered that turn with no
 `UserPromptSubmit` (Q1a, Q5), so the veto didn't run. If that also happens in an
 interactive session, what gets in is the fixed notice, never a message body, and the
 unconsumed nonce stops later wakes in that session. Whether it happens is open (below).
