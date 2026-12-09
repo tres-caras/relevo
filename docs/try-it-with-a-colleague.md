@@ -100,7 +100,9 @@ nothing is lost, and it closes the replay of a message from another mailbox:
 relevo set min_format 2
 ```
 
-Both steps only go one way: Relevo never goes back to format 1 for this mailbox.
+Both steps only go one way. From now on you refuse format 1 messages. Your first send
+fixes your own sending at format 2 as well: after that, Relevo never sends format 1 to this
+mailbox again, even if the repository later says `format: 1`.
 
 Your state lives in `~/.relevo`. `relevo status` should now show your pinned mailbox id,
 `accepts from 2 (min_format)` and `sending: format 2`.

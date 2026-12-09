@@ -45,8 +45,10 @@ shows it anyway:
 **Not protected:**
 
 - **The past, once a key leaks.** The ciphertext stays in the history for good. Whoever gets a
-  recipient's private key later can read every old message to that key. Revoking the key
-  stops new messages; it does not protect old ones. There is no forward secrecy.
+  private key later can read every old message encrypted to it: the recipient's key opens
+  what was sent to them, and the sender's key opens what they sent, since each message is
+  also encrypted to its sender (section 4). Revoking the key stops new messages; it does not
+  protect old ones. There is no forward secrecy.
 - **The endpoints.** The decrypted text reaches the receiver's Claude session, its
   transcript and whatever that session does with it, as today.
 
@@ -54,8 +56,10 @@ shows it anyway:
 
 Relevo does no cryptography of its own (design principle 5). The candidate is
 [age](https://age-encryption.org), a small, audited file encryption tool with a stable
-format. It matters here because **age can encrypt to an SSH public key** (`ssh-ed25519` and
-`ssh-rsa`) and decrypt with the matching private key file. Relevo already holds every
+format. It matters here because **age can encrypt to an SSH public key** (`ssh-ed25519`, and
+`ssh-rsa` of at least 2048 bits) and decrypt with the matching private key file. Being in
+`allowed_signers` does not make a key usable for this: the keys would be checked before
+encryption is turned on. Relevo already holds every
 member's SSH public key in `allowed_signers`, so nobody would have to hand out new keys.
 
 What that means in practice:
@@ -63,7 +67,9 @@ What that means in practice:
 - `age` (or a compatible implementation such as `rage`) becomes a dependency. Today Relevo
   needs only git, Python's standard library and `ssh-keygen`.
 - **Decryption needs the private key file.** age does not use the ssh-agent, so a key that
-  only lives in the agent can't decrypt. A key with a passphrase asks for it.
+  only lives in the agent can't decrypt, even if it was added with `ssh-add` as the guide
+  suggests. A key with a passphrase asks for it, and a hook running in the background has
+  nobody to ask (section 5).
 - **Hardware keys (`ed25519-sk`) and ECDSA keys can't decrypt** with age's SSH support.
   People with those keys would need a second, decryption-only key, listed separately.
 
@@ -80,6 +86,7 @@ from: alice
 to: bob
 id: 20261208T153000Z-1f2e3d4c5b6a7980
 expires: 2026-12-15T15:30:00Z
+created: 2026-12-08T15:30:00Z
 level: suggest
 encryption: age
 ---
@@ -106,17 +113,23 @@ In this order, and nothing is shown if any step fails:
 1. Everything format 2 checks: file modes and sizes, the envelope, the signature by an
    effective signer who is the `from`, revocation, the mailbox pin, the recipient, the path,
    the times.
-2. Decrypt with the receiver's private key, within the hook's time budget.
+2. Decrypt with the receiver's private key, within the hook's time budget. If there is no
+   key the hook can use without asking (a passphrase, a key only in the agent), the message
+   is **not rejected**: it waits, verified but unread, and the person is told to decrypt it
+   in a terminal step (`/relevo:inbox` or a command) that can ask for the passphrase. That
+   waiting state is kept apart from a final rejection.
 3. The inner header equals the outer one.
 4. Then, as today: the body is cleaned and shown as data from that person.
 
-A message the receiver can't decrypt (no usable key, a wrong recipient set) is recorded
-with the reason and not shown.
+A message that none of the receiver's keys can decrypt (it was not encrypted to them) or
+whose inner header does not match is rejected, with the reason, and not shown.
 
 ## 6. Costs and limits
 
-- **A lost key loses the messages.** Nobody can read them again, not even an administrator.
-  A key rotation has to happen before the old key is gone, or the waiting messages are lost.
+- **Lost keys can lose messages.** A message is readable by each key it was encrypted to
+  (the recipient's keys and the sender's). If all of them are lost, nobody can read it again,
+  not even an administrator. A new key does not open old messages: before retiring an old
+  key, keep access to the history you need, or decrypt and re-encrypt those messages.
 - **No forward secrecy** (section 2).
 - **One more dependency** for every member, and one more thing to keep updated.
 - **The private key has to be readable by the hook.** It becomes the secret that decides who
@@ -147,8 +160,11 @@ There is no falling back to the clear when encryption fails: the send stops and 
   parser is strict. Adding a line needs a new version of that file.
 - **Padding:** whether to round message sizes up (to 1 KB, for instance) so that the size
   says less.
-- **Keys that can't decrypt** (hardware keys, ECDSA): a separate decryption key per person,
-  and where it is listed.
+- **Keys that can't decrypt** (hardware keys, ECDSA, RSA under 2048 bits): a separate
+  decryption key per person, and where it is listed.
+- **Unlocking in the background:** how a person with a passphrase on their key reads
+  encrypted messages without typing it on every prompt (an unlocked copy has the risks of
+  section 6), and how the waiting state of section 5 is shown.
 - **More than one recipient:** today a message has one `to`. Group messages would need a
   recipient list in the envelope.
 - **Implementation:** the `age` binary as a subprocess (like `ssh-keygen` today) versus a

@@ -60,15 +60,19 @@ other messages:
    format 1. In format 2 the file is `msg/<recipient>/<id>.md`, its header also names the
    mailbox, and its signature sits next to it ([docs/format-v2.md](docs/format-v2.md)); a
    new mailbox set up with the guide uses format 2.
-2. The sender adds it in a commit signed with their SSH key and pushes. Sending takes data
+2. The sender adds it (in format 2, with its `.sig`) in a commit signed with their SSH key
+   and pushes. Sending takes data
    off the machine, so `/relevo:send` can only be started by the person (Claude can't
    invoke it on its own), and the plugin asks Claude Code to prompt you before the push
    (see limit 6 if you bypass permissions).
 3. The receiver's plugin fetches the mailbox when a session starts and at most once a
    minute while you work. A message is shown only if:
-   - exactly one commit added the file, and that commit changed nothing else;
-   - the commit is signed by a key that is in **both** the receiver's pinned copy of
-     `allowed_signers` and the mailbox's current one, and is not revoked;
+   - in format 1, exactly one commit added the file, that commit changed nothing else, and
+     it is signed; in format 2, the file's own signature (the `.sig` next to it) covers its
+     exact bytes, and the mailbox it names is the one the receiver pinned, with the file at
+     exactly `msg/<to>/<id>.md`;
+   - the signing key is in **both** the receiver's pinned copy of `allowed_signers` and the
+     mailbox's current one, and is not revoked;
    - the signer is the `from` of the message, and the receiver is its `to`;
    - it hasn't expired and hasn't been shown before.
 4. Claude sees the message inside a delimiter with a random suffix (so the text can't fake
