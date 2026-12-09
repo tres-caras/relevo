@@ -185,8 +185,30 @@ def atomic_write(path, data, mode=0o600):
         raise
 
 
+def run_in_group(cmd, env, input, timeout, what):
+    """Run in a new process group; on a timeout kill the whole group (ssh and helpers too),
+    so nothing outlives the bound. Used for the gated fetch, whose reservation must not
+    expire while any part of it still runs."""
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                             start_new_session=True,
+                             stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL)
+    except OSError:
+        raise GitError("cannot run git")
+    try:
+        out, err = p.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.communicate()
+        raise GitError("git %s timed out" % what)
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
 def run_git(args, git_dir=None, cfg=(), input=None, timeout=30, env_extra=None,
-            check=True, binary=False, user_config=False):
+            check=True, binary=False, user_config=False, group_kill=False):
     """Run git with the safety flags. Returns stdout (str, or bytes if binary).
     user_config=False (the default, for every read of the mailbox): no git config from the
     user or the environment, and the signature checkers pinned (see GIT_ENV_DROP)."""
@@ -211,28 +233,17 @@ def run_git(args, git_dir=None, cfg=(), input=None, timeout=30, env_extra=None,
         env.update(env_extra)
     if GIT_DEADLINE is not None:
         timeout = min(timeout, max(0.1, GIT_DEADLINE - time.monotonic()))
-    try:
-        # Unattended, git runs in its own process group, and a timeout kills the whole group
-        # (ssh and helpers included), so nothing outlives the bound. A person's init/trust
-        # keep the terminal, so ssh can ask for a passphrase.
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-                             start_new_session=BATCH, stdin=subprocess.PIPE if input is not None
-                             else subprocess.DEVNULL)
-    except OSError:
-        raise GitError("cannot run git")
-    try:
-        out, err = p.communicate(input, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    if group_kill:
+        p = run_in_group(cmd, env, input, timeout, args[0])
+    else:
+        kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
         try:
-            if BATCH:
-                os.killpg(p.pid, signal.SIGKILL)
-            else:
-                p.kill()
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=timeout, env=env, **kw)
+        except subprocess.TimeoutExpired:
+            raise GitError("git %s timed out" % args[0])
         except OSError:
-            pass
-        p.communicate()
-        raise GitError("git %s timed out" % args[0])
-    p.stdout, p.stderr = out, err
+            raise GitError("cannot run git")
     if check and p.returncode != 0:
         err = p.stderr.decode("utf-8", "replace").strip().splitlines()
         raise GitError("git %s failed (exit %d)" % (args[0], p.returncode),
@@ -376,7 +387,7 @@ class Cfg:
             assert d.get("delivery", "full") in ("full", "notice")
             assert d.get("trigger", "prompt") in TRIGGERS
             ps = d.get("poll_seconds", 60)
-            assert type(ps) is int and 15 <= ps <= 3600
+            assert type(ps) is int and 0 <= ps <= 86400
             assert "mailbox_id" not in d or isinstance(d["mailbox_id"], str)
         except Exception:
             raise Fail("%s is unreadable or invalid; run `relevo init` again" % self.path)
@@ -448,16 +459,16 @@ def refspec(branch):
     return "+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch)
 
 
-def fetch_tip(cfg, timeout=30):
+def fetch_tip(cfg, timeout=30, group_kill=False):
     """Fetch the mailbox branch (forced refspec) and return the tip sha. Raises GitError."""
     run_git(["fetch", "--no-tags", "--quiet", "origin", refspec(cfg["branch"])],
-            git_dir=cfg.mailbox, timeout=timeout, user_config=True)
-    return local_tip(cfg)
+            git_dir=cfg.mailbox, timeout=timeout, user_config=True, group_kill=group_kill)
+    return local_tip(cfg, group_kill)
 
 
-def local_tip(cfg):
+def local_tip(cfg, group_kill=False):
     out = run_git(["rev-parse", "--verify", "--quiet", cfg.tip_ref + "^{commit}"],
-                  git_dir=cfg.mailbox, check=False)
+                  git_dir=cfg.mailbox, check=False, group_kill=group_kill)
     if not out or not out.strip():
         raise GitError("the mailbox has no branch '%s'" % cfg["branch"])
     return out.strip()
@@ -1381,7 +1392,7 @@ def gated_fetch(cfg, kind="ring"):
     # One bound for the whole fetch, ending before the reservation does (FETCH_CUT + 2).
     GIT_DEADLINE = time.monotonic() + FETCH_CUT
     try:
-        fetch_tip(cfg, timeout=FETCH_CUT)
+        fetch_tip(cfg, timeout=FETCH_CUT, group_kill=True)
         good = True
     except Fail:
         pass

@@ -719,11 +719,11 @@ Header keys after the envelope, trust, revocation, framing | Closed | Changing a
   successful fetch, so state written by 0.1.1 keeps working.
 - **The digests use git's blob ids** for both files, not `sha256` of their bytes. For change
   detection they are the same; another transport would use its own content ids.
-- **Time bounds:** unattended `git` calls and every `ssh-keygen` run in their own process
-  group, and a timeout kills the whole group. A gated fetch has one bound for the whole
-  operation (13 seconds), below its reservation's deadline (15). `init` and `trust` keep the
-  terminal, so ssh can still ask for a passphrase. The 512 MB storage watch during a fetch
-  and the size cap on listings are not implemented.
+- **Time bounds:** the gated fetch's `git` calls and every `ssh-keygen` run in their own
+  process group, and a timeout kills the whole group. A gated fetch has one bound for the
+  whole operation (13 seconds), below its reservation's deadline (15). Other `git` calls keep
+  0.1.1's per-call timeout. The 512 MB storage watch during a fetch and the size cap on
+  listings are not implemented.
 - **`FileChanged` has no matcher.** For that event a matcher names literal files in the
   working directory, so the hook filters `file_path` itself and ignores anything but
   `RELEVO_HOME/ring`.
