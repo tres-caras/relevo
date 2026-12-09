@@ -31,6 +31,9 @@ PRINCIPAL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 LEVELS = ("notify", "suggest")
 BODY_CAP = 7000
 MAX_RECIPIENTS = 20
+# What the receiver's cleaning removes (docs/protocol.md, section 6.4), CR included.
+HIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e"
+                    "\u2060\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 INBOX_DESCRIPTION = (
@@ -93,9 +96,13 @@ class Peer:
             if not line:
                 continue
             try:
-                return json.loads(line)
+                msg = json.loads(line)
             except ValueError:
                 self.send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+                continue
+            if isinstance(msg, dict):
+                return msg
+            # Batches and bare values are not MCP messages (2025-06-18): ignored.
 
     def request(self, method, params, timeout=600):
         """A request from the server to the client (elicitation); waits for its answer."""
@@ -168,10 +175,14 @@ def tool_send(peer, args):
             "elicitation), and Relevo never sends without one. Your user can send it from "
             "their own terminal with:\n  relevo send --to %s --level %s\nand the text on stdin." % (to, level),
             True)
-    shown = body if len(body) <= 1500 else body[:1500] + "\n[... %d more characters]" % (len(body) - 1500)
+    if HIDDEN.search(body):
+        # The person must see exactly what is signed: control, bidi, zero-width and tag
+        # characters can hide or reorder text in the dialog.
+        return text("Not sent: the text has invisible or control characters (only newlines and tabs "
+                    "are allowed). Remove them and try again.", True)
     answer = peer.request("elicitation/create", {
         "message": ("Relevo: send this message, signed with your key?\n\n"
-                    "To: %s\nLevel: %s\n\n%s" % (", ".join(names), level, shown)),
+                    "To: %s\nLevel: %s\n\n%s" % (", ".join(names), level, body)),
         "requestedSchema": {
             "type": "object",
             "properties": {"send": {"type": "boolean", "title": "Send it",
@@ -179,8 +190,10 @@ def tool_send(peer, args):
             "required": ["send"],
         },
     })
-    result = (answer or {}).get("result") or {}
-    if result.get("action") != "accept" or (result.get("content") or {}).get("send") is not True:
+    result = answer.get("result") if isinstance(answer, dict) else None
+    content = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(result, dict) or result.get("action") != "accept" or \
+            not isinstance(content, dict) or content.get("send") is not True:
         return text("Not sent: your user did not confirm it.")
     rc, out = run_relevo(["send", "--to", to, "--level", level], stdin=body.encode("utf-8"), timeout=180)
     return text(out or ("Sent." if rc == 0 else "Not sent."), rc != 0)

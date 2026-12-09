@@ -164,6 +164,30 @@ class McpServerTest(World2):
             self.assertTrue(err, bad)
         self.assertEqual(len(c.elicited), 1)
 
+    def test_mcp_11_dialog_shows_the_whole_text(self):
+        body = "start " + "x" * 6000 + " END-OF-TEXT\n"
+        c = self.client("alice", answer={"action": "accept", "content": {"send": True}})
+        out, err = c.tool("relevo_send", to="bob", level="notify", body=body)
+        self.assertFalse(err, out)
+        self.assertIn("END-OF-TEXT", c.elicited[0]["message"])
+
+    def test_mcp_12_hidden_characters_refused_before_asking(self):
+        c = self.client("alice", answer={"action": "accept", "content": {"send": True}})
+        for body in ("pay \u202eevil\n", "a\u200bb\n", "x\x1b[2Jy\n", "tag\U000e0041\n", "cr\r\n"):
+            out, err = c.tool("relevo_send", to="bob", level="notify", body=body)
+            self.assertTrue(err, repr(body))
+        self.assertEqual(c.elicited, [])
+        self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_13_odd_client_messages_do_not_crash_or_send(self):
+        c = self.client("alice", answer=["accept"])
+        c.write(42)
+        c.write([{"jsonrpc": "2.0", "id": 99, "method": "ping"}])
+        out, err = c.tool("relevo_send", to="bob", level="notify", body="x\n")
+        self.assertIn("did not confirm", out)
+        self.assertEqual(c.call("ping", {})["result"], {})
+        self.assertEqual(self.msg_files("bob"), [])
+
     def test_mcp_09_unknown_tool_and_method(self):
         c = self.client("alice")
         self.assertIn("error", c.call("tools/call", {"name": "relevo_trust", "arguments": {}}))

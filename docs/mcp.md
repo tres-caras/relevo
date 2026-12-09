@@ -17,7 +17,9 @@ Tool | What it does | When the agent may call it
 `relevo_send` | sends one message, or one per recipient (`bob,carol`, up to 20) | only when the person asked for that message; the person confirms it in the host's dialog
 
 **Sending needs the person, every time.** `relevo_send` asks the host to show the person the
-exact recipients, level and text (MCP *elicitation*) and sends only if they accept. If they
+exact recipients, level and whole text (MCP *elicitation*) and sends only if they accept.
+A text with control, bidi, zero-width or tag characters is refused before the dialog,
+because they can hide or reorder what the person reads. If they
 decline or cancel, or the host can't show that dialog (a non-interactive run, or a host
 without elicitation), nothing is sent, and the agent is told why. This was checked with
 Codex 0.174 and 0.175: `codex exec` sends nothing; the interactive Codex shows the dialog,
