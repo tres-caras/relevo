@@ -1870,7 +1870,15 @@ def hook_run(cfg, event, start=None):
             shown.append(m)
         if shown and wait_ctx and \
                 len(frame(shown, "x" * NOTE_ROOM, notice)) + len(wait_ctx) + 2 > HOOK_MAX_CHARS:
-            shown = []   # no room beside this long message: it comes on the next prompt, the note now
+            # No room beside this long message. The note goes first, and the message comes on
+            # the next prompt; but a message waits like this only once, and never when the
+            # rest overflow to /relevo:inbox (it would go there too): then the note waits.
+            overflowing = len(res.accepted) - len(elsewhere) >= HOOK_MAX_MESSAGES and res.unchecked > 0
+            if overflowing or state.get("waited_for_note") == shown[0]["key"]:
+                fresh_wait, wait_ctx = [], ""
+            else:
+                state["waited_for_note"] = shown[0]["key"]
+                shown = []
         if fresh_wait:
             notes.append(waiting_note(fresh_wait, now))
         # Files git failed on are tried again at the next fetch, not on every prompt.

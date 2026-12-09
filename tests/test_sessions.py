@@ -411,6 +411,42 @@ class Sessions(World2):
         self.assertIn("LLLL", got)
         self.assertIn("MMMM", got)
 
+    def test_s31_a_long_message_waits_for_a_note_only_once_and_never_into_the_inbox(self):
+        import time
+        self.hook_in("alice", "S3", "docs")
+        self.hook_in("alice", "S4", "notes")
+        asked, reply = self.ask_and_answer()
+        self.hook_in("alice", "S2", "web", "UserPromptSubmit")   # S2 holds it: an active hold
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"L" * 7000 + b"\n")
+        time.sleep(1.1)   # ids are per second: the long one is the oldest
+        for i in range(6):
+            self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"short %d\n" % i)
+        first = self.context(self.hook_in("alice", "S3", "docs", "UserPromptSubmit"))
+        self.assertIn("LLLL", first)                  # more than 5 wait: the long one is not sent away
+        self.assertNotIn("waiting for another of your user's sessions", first)
+        self.assertIn("waiting for another of your user's sessions",
+                      self.context(self.hook_in("alice", "S3", "docs", "UserPromptSubmit")))
+
+    def test_s32_a_new_note_does_not_hold_back_the_same_message_twice(self):
+        self.hook_in("alice", "S1", "billing")
+        self.hook_in("alice", "S2", "web")
+        asked = []
+        for q in (b"q1\n", b"q2\n"):
+            rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1",
+                                       cwd="billing", input=q)
+            asked.append(self.sent_id(out))
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", asked[0]], input=b"a1\n")
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"L" * 7000 + b"\n")
+        first = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertIn("waiting for another of your user's sessions", first)
+        self.assertNotIn("LLLL", first)               # waited once, for the note
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", asked[1]], input=b"a2\n")
+        second = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertIn("LLLL", second)                 # not twice: the new note waits instead
+        self.assertNotIn("waiting for another of your user's sessions", second)
+        third = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertIn("waiting for another of your user's sessions", third)
+
     def test_s30_a_reply_stops_being_announced_after_the_cap(self):
         asked, reply = self.ask_and_answer()
         st = self.tmp / "alice" / "state.json"
