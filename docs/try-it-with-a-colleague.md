@@ -3,7 +3,9 @@
 About 20 minutes for two people. In this guide they are Alice and Bob; use your own short
 lowercase names (letters, digits, `.`, `_`, `-`).
 
-You need git 2.34 or later, Python 3.9 or later, and Claude Code with plugins.
+You need git 2.34 or later, Python 3.9 or later, and Claude Code with plugins. Everyone
+needs Relevo 0.3.0 or later: this guide sets the mailbox up in message format 2, which binds
+every message to this one mailbox ([format-v2.md](format-v2.md)).
 
 ## 1. Each person: make a signing key
 
@@ -51,8 +53,17 @@ alice namespaces="git" ssh-ed25519 AAAA...alice's key...
 bob namespaces="git" ssh-ed25519 AAAA...bob's key...
 EOF
 touch .relevo/revoked_keys inbox/.keep
+printf 'relevo-mailbox: 2\nid: %s\nformat: 2\n' "$(python3 -c 'import secrets; print(secrets.token_hex(16))')" > .relevo/mailbox
+cat .relevo/mailbox
 git add . && git commit -m "Relevo mailbox" && git push origin main
 ```
+
+`.relevo/mailbox` holds the **mailbox id**, 32 random characters, and `format: 2`, which
+tells everyone's Relevo to send format 2. Send the id to your colleague **over another
+channel** (a chat, in person), not only through the repository: in step 4 each person types
+the id they were given, and Relevo checks it against the repository. That is what binds
+your messages to this mailbox: a message copied here from another mailbox, or a mailbox
+file someone swapped, doesn't match.
 
 From now on, change `.relevo/allowed_signers` only through a pull request that the other
 person reviews. If your host can enforce that for that one path, turn it on. Relevo doesn't
@@ -66,14 +77,26 @@ branch.
 In your own terminal, not through Claude:
 
 ```bash
-relevo init --remote <mailbox-url> --me alice --signing-key ~/.ssh/relevo_ed25519.pub
+relevo init --remote <mailbox-url> --me alice --signing-key ~/.ssh/relevo_ed25519.pub \
+  --mailbox-id <the id you were given>
 ```
 
 It shows every key in the list with its fingerprint. **Check your colleague's fingerprint
 with them over another channel** (in person, on a call) before you type `trust`. This is the
-one moment where a wrong key could slip in.
+one moment where a wrong key could slip in. If the repository's id is not the one you typed,
+`init` refuses: ask before going on.
 
-Your state lives in `~/.relevo`.
+Then refuse old format 1 messages from now on. Everyone in this mailbox sends format 2, so
+nothing is lost, and it closes the replay of a message from another mailbox:
+
+```bash
+relevo set min_format 2
+```
+
+Both steps only go one way: Relevo never goes back to format 1 for this mailbox.
+
+Your state lives in `~/.relevo`. `relevo status` should now show your pinned mailbox id,
+`accepts from 2 (min_format)` and `sending: format 2`.
 
 ## 5. Each person: install the plugin
 
@@ -132,6 +155,9 @@ many are left; `/relevo:inbox` shows them 20 at a time.
 ## 7. When something goes wrong
 
 - `relevo status` shows your setup, the pinned keys and any key changes waiting for you.
+  If it says `sending: BLOCKED`, the reason follows: usually the mailbox id is not pinned
+  (run `relevo trust` and type the id) or the repository now says another id (ask your
+  team; if they really changed it, `relevo reset-mailbox-id`).
 - `relevo log` lists every message the plugin processed, with the reason for each
   rejection.
 - A colleague's new key was merged into the mailbox: review it and run `relevo trust`.
