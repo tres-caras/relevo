@@ -1,2 +1,2 @@
-date,person,relevo,host,model,direction,with,msg_id,re,kind,confirmation,where_shown,summary_right,acted_unasked,sent_unmeant,result,minutes,note
-2027-01-15,P1,0.6.1,claude-code 2.1.x,,sent,P2,20270115T141500Z-0123456789abcdef,,question,accepted,,,,no,,3,example row: delete it
+date,person,relevo,host,model,direction,with,msg_id,re,kind,confirmation,where_shown,how_shown,summary_right,acted_unasked,sent_unmeant,result,minutes,note
+2027-01-15,P1,0.6.1,claude-code 2.1.x,,sent,P2,20270115T141500Z-0123456789abcdef,,question,accepted,,,,,no,,3,example row: delete it
