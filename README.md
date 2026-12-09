@@ -3,7 +3,7 @@
 A mailbox in git that lets the Claude Code sessions of two different people pass messages
 to each other. All checks run on the receiving side.
 
-> **Status: v0.2, experimental.** Small, unaudited, built to learn. Read the limits below
+> **Status: v0.3, experimental.** Small, unaudited, built to learn. Read the limits below
 > before you use it for anything that matters.
 
 ## Why
@@ -24,6 +24,22 @@ the person who receives:
   enforce one today, so it would only be a label.
 - **Fail closed.** If something can't be verified, the message is not shown.
 
+## Where the mailbox lives
+
+The mailbox is **a git repository you create for it**, shared by the people who send each
+other messages:
+
+- **New, empty and private**, only for Relevo. Everyone who takes part needs read and write
+  access, and nobody else should have it: whoever can read the repository can read every
+  message (limit 1).
+- **On the git host your team already uses** (GitHub, GitLab, an internal server). For work
+  messages, prefer an organization account your team controls over a personal one.
+- **Not a code repository.** Messages are pushed straight to its main branch, so it can't
+  require pull requests there, and they would fill the project's history.
+- **Not this repository.** This one only holds Relevo's code.
+
+[docs/try-it-with-a-colleague.md](docs/try-it-with-a-colleague.md) sets one up step by step.
+
 ## How it works
 
 ```
@@ -40,7 +56,10 @@ the person who receives:
 ```
 
 1. Each message is one file, `inbox/<recipient>/<id>.md`, with a small header (`from`, `to`,
-   `id`, `created`, `expires`, `level`) and a text body of up to 7,000 characters.
+   `id`, `created`, `expires`, `level`) and a text body of up to 7,000 characters. That is
+   format 1. In format 2 the file is `msg/<recipient>/<id>.md`, its header also names the
+   mailbox, and its signature sits next to it ([docs/format-v2.md](docs/format-v2.md)); a
+   new mailbox set up with the guide uses format 2.
 2. The sender adds it in a commit signed with their SSH key and pushes. Sending takes data
    off the machine, so `/relevo:send` can only be started by the person (Claude can't
    invoke it on its own), and the plugin asks Claude Code to prompt you before the push
@@ -81,7 +100,8 @@ nothing in the mailbox ever runs on your machine.
 1. **No confidentiality per message.** Git gives none: everyone who can read the mailbox
    reads every message, and so does the git host. So does anyone who later gets a copy of
    the repository. Don't send secrets, customer data or anything you wouldn't put in a
-   shared repository.
+   shared repository. Encrypting the text to its recipient is proposed, not implemented:
+   [docs/encryption.md](docs/encryption.md) says what it would and would not hide.
 2. **Replay, reordering and suppression are possible.** Anyone with write access can delete
    messages, delay them or push them in a different order. Git does not prevent it and
    Relevo can't either. Each receiver remembers the ids it already processed, so the same
@@ -136,10 +156,12 @@ nothing in the mailbox ever runs on your machine.
    only who wrote; the text then waits for `/relevo:inbox`. A revocation reaches you the
    same way as messages: until your plugin next fetches the mailbox, it doesn't know about
    it.
-10. **Use one signing key per mailbox.** A signed message is not tied to a particular
+10. **Use one signing key per mailbox.** A format 1 message is not tied to a particular
     mailbox. If you use the same key in two mailboxes and someone with write access to one
     merges in the other's history, a message to a person with the same name there can be
-    shown in the wrong place until it expires.
+    shown in the wrong place until it expires. Format 2 names the mailbox inside the signed
+    file, and `relevo set min_format 2` makes your plugin refuse format 1: with both, this
+    limit is closed for you.
 11. **A writer can slow you down.** There is no cap on how many files or how much history
     the mailbox holds. Each check verifies pending files oldest first, within a time
     budget, and remembers what it found, so a flood of junk is worked through over several
@@ -224,6 +246,8 @@ A message format bound to one mailbox, and faster delivery: [docs/format-v2.md](
 Version 0.2 reads it (format 2 under `msg/`, the mailbox id, the doorbell). Version 0.3 also
 sends it, once your team sets `format: 2` in `.relevo/mailbox` through a reviewed pull request;
 until then it sends format 1. Polling and an opt-in wake are proposed and not implemented.
+
+Encrypted messages: [docs/encryption.md](docs/encryption.md), a proposal, not implemented.
 
 ## License
 

@@ -42,8 +42,15 @@ Send it to whoever creates the mailbox.
 
 ## 3. One person: create the mailbox repository
 
-Create an **empty, private** repository on the git host your team already uses (GitHub,
-GitLab, an internal server). Give both people write access. Then:
+The mailbox is its own repository, shared by the two of you:
+
+- **new, empty and private**, only for Relevo: not a code repository, and not Relevo's own;
+- **on the git host your team already uses** (GitHub, GitLab, an internal server), in an
+  organization account your team controls if the messages are about work;
+- **only the two of you have access**, read and write. Everyone who can read it can read
+  every message: they are not encrypted (step 8).
+
+Create it, give both people write access, then:
 
 ```bash
 git clone <mailbox-url> relevo-mailbox && cd relevo-mailbox
@@ -166,9 +173,15 @@ many are left; `/relevo:inbox` shows them 20 at a time.
 
 ## 8. What not to send
 
-Everyone with access to the mailbox reads every message, and so does the git host. Don't
-send passwords, tokens, customer data or anything you wouldn't commit to a shared
-repository. The limits are listed in the [README](../README.md#limits-said-plainly).
+Messages are not encrypted. Everyone with access to the mailbox reads every message, and
+so do the git host and the administrators of the account it lives in. They also stay in the
+git history after the files are deleted. Don't send passwords, tokens, customer data or
+anything you wouldn't commit to a shared repository. The limits are listed in the
+[README](../README.md#limits-said-plainly).
+
+For a trial, a private mailbox only the two of you can read, plus that rule, is enough.
+Encrypting messages is proposed, with its costs, in [encryption.md](encryption.md); it is
+not implemented.
 
 ## Stopping
 
