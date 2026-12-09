@@ -25,6 +25,7 @@ const MAX_MAILBOX_LIST_BYTES = 262144;
 const FIVE_MINUTES = 5 * 60 * 1000;
 const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const KEY_LIST_UTF8 = new TextDecoder('utf-8', { ignoreBOM: true });
 
 function sshKeygen(args, input) {
   const result = spawnSync('ssh-keygen', args, {
@@ -56,29 +57,18 @@ function parsePublicKey(type, blob) {
   return { line, fingerprint };
 }
 
-// Sections 3.2 and 3.3: handle malformed UTF-8 one line at a time.
+// Sections 3.2 and 3.3: replace malformed UTF-8 before applying line and field rules.
 function keyListLines(bytes) {
-  const lines = [];
-  for (let start = 0; start < bytes.length;) {
-    const newline = bytes.indexOf(0x0a, start);
-    const end = newline === -1 ? bytes.length : newline;
-    try {
-      const line = UTF8.decode(bytes.subarray(start, end)).replace(/^[\t \r]+|[\t \r]+$/gu, '');
-      lines.push(line);
-    } catch {
-      lines.push(null);
-    }
-    start = end + 1;
-  }
-  return lines;
+  return KEY_LIST_UTF8.decode(bytes).split('\n')
+    .map(line => line.replace(/^[\t \r]+|[\t \r]+$/gu, ''));
 }
 
 // Section 3.2: index each key by all of its listed principals.
 function parseSigners(bytes, strict) {
   const signers = new Map();
   for (const line of keyListLines(bytes)) {
-    if (line === '' || line?.startsWith('#')) continue;
-    const fields = line?.split(/[\t ]+/u) ?? [];
+    if (line === '' || line.startsWith('#')) continue;
+    const fields = line.split(/[\t ]+/u);
     const principal = fields.shift();
     if (fields[0] === 'namespaces="git"') fields.shift();
     const key = PRINCIPAL.test(principal ?? '') && parsePublicKey(fields[0], fields[1]);
@@ -99,8 +89,8 @@ function parseSigners(bytes, strict) {
 function parseRevocations(bytes) {
   const revoked = new Map();
   for (const line of keyListLines(bytes)) {
-    if (line === '' || line?.startsWith('#')) continue;
-    const fields = line?.split(/[\t ]+/u) ?? [];
+    if (line === '' || line.startsWith('#')) continue;
+    const fields = line.split(/[\t ]+/u);
     const key = parsePublicKey(fields[0], fields[1]);
     if (!key) return null;
     revoked.set(key.fingerprint, key.line);
@@ -247,6 +237,13 @@ function checkAddress(envelope, path, receiver) {
   return null;
 }
 
+// Section 5.6: decide newer formats without parsing their remaining fields.
+function checkNewerVersion(envelope, now) {
+  if (envelope.version === 2) return null;
+  if (now >= envelope.expires) return { outcome: 'expired', reason: null };
+  return { outcome: 'newer', reason: null };
+}
+
 // Sections 4 and 5.7: parse the version 2 fields only after authenticating the envelope.
 function parseVersionTwo(lines) {
   const created = utcMillis(field(lines[6], 'created'));
@@ -259,12 +256,17 @@ function parseVersionTwo(lines) {
   return { created, body: lines.slice(9).join('\n') };
 }
 
-// Section 5.8: validate lifetime and skew before classifying an expired message.
+// Section 5.8: validate creation skew and lifetime before checking expiry.
 function checkTimes(created, expires, now) {
   if (created - now > FIVE_MINUTES) return rejected('future-created');
   if (expires <= created || expires - created > THIRTY_DAYS) return rejected('bad-expiry');
-  if (expires <= now) return { outcome: 'expired', reason: null };
   return null;
+}
+
+// Section 5.9: decide expiry or acceptance after all version 2 checks pass.
+function decideVersionTwo(message, expires, now) {
+  if (now >= expires) return { outcome: 'expired', reason: null };
+  return { outcome: 'accepted', reason: null, body: cleanBody(message.body) };
 }
 
 // Section 6.4: preserve tabs, line feeds, and all other permitted body characters.
@@ -284,13 +286,13 @@ function verifyMessage(relativePath, file, signature, receiver, now, trust, path
   const addressError = checkAddress(envelope, file.path, receiver);
   if (addressError) return rejected(addressError);
 
-  // Section 5.6: an authenticated future version is reported without exposing its suffix.
-  if (envelope.version > 2) return { outcome: 'newer', reason: null };
+  const envelopeOutcome = checkNewerVersion(envelope, now);
+  if (envelopeOutcome) return envelopeOutcome;
   const message = parseVersionTwo(envelope.lines);
   if (message.outcome) return message;
   const timeOutcome = checkTimes(message.created, envelope.expires, now);
   if (timeOutcome) return timeOutcome;
-  return { outcome: 'accepted', reason: null, body: cleanBody(message.body) };
+  return decideVersionTwo(message, envelope.expires, now);
 }
 
 function readVector({ receiver, mailbox }) {

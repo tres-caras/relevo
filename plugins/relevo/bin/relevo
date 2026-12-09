@@ -943,7 +943,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     if not cfg.revoked.is_file():
         res.blocked = "local revocation list %s is missing; nothing delivered (fail closed)" % cfg.revoked
         return res
-    local, bad = parse_revoked(cfg.revoked.read_text())
+    local, bad = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace"))
     if bad:
         res.blocked = "local revocation list has an invalid line; nothing delivered"
         return res
@@ -2372,7 +2372,7 @@ def cmd_revoke(args):
     for t, b in keys:
         print("  revoke %s (%s)" % (fingerprint(b), t))
     confirm("revoke", "Revoke %s for everyone on this mailbox?" % label)
-    local, _ = parse_revoked(cfg.revoked.read_text() if cfg.revoked.is_file() else "")
+    local, _ = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace") if cfg.revoked.is_file() else "")
     merged = local + [k for k in keys if k not in local]
     atomic_write(cfg.revoked, "".join("%s %s\n" % k for k in merged))
     print("Revoked locally.")
@@ -2531,7 +2531,7 @@ def cmd_status(args):
             print("pending trust changes: none")
     except Fail as e:
         print("pending trust changes: unknown (%s)" % e)
-    rev, _ = parse_revoked(cfg.revoked.read_text()) if cfg.revoked.is_file() else ([], [])
+    rev, _ = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace")) if cfg.revoked.is_file() else ([], [])
     print("revoked keys: %d%s" % (len(rev), "" if cfg.revoked.is_file() else " (FILE MISSING: nothing is delivered)"))
     print("last fetch: %s" % (iso(st["last_fetch"]) if st.get("last_fetch") else "never"))
     if st.get("failures"):

@@ -36,3 +36,34 @@ list types.
   a path with descendants is treated as a present directory even if it has no explicit
   tree entry. The interface cannot distinguish an absent entry from an empty directory
   omitted by a snapshot producer.
+
+## Round 3
+
+Runner final line: `52/53 vectors passed`
+
+- Section 3.2 now replaces malformed UTF-8 with U+FFFD in both signer lists. The reader
+  ignores full-line and trailing comments as before. A replacement in a principal,
+  option, key type, or base64 field fails the field's grammar.
+- Section 5, steps 6 and 8, now classifies `now >= expires` as `expired` after signature
+  and address checks, before checking for a newer version or parsing the rest of version
+  2. Step 8 still checks creation skew and lifetime for live version 2 messages.
+- Vector `41-reject-expires-before-created` expects `rejected/bad-expiry`. Its expiry is
+  `2026-12-09T10:59:59Z` and its receiver time is `2026-12-09T12:00:00Z`, so step 6
+  requires `expired`. A temporary copy with receiver time `2026-12-09T10:55:00Z` returned
+  `rejected/bad-expiry` at step 8.
+- Section 3.3 still leaves the revocation-list decoding rule implicit. The reader treats
+  its reference to §3.2's comment rules as including replacement in comments. Malformed
+  UTF-8 in either revocation key field still invalidates the list and halts delivery.
+  The other open points above remain open.
+
+## Round 4
+
+Runner final line: `53/53 vectors passed`
+
+- Section 5, step 6, now decides `expired` or `newer` only for versions above 2. For
+  version 2, the reader parses the remaining header at step 7 and checks the date
+  constraints at step 8 before deciding expiry at step 9.
+- Vector 41 now returns `rejected/bad-expiry` at step 8. Vector 42 verifies expiry at
+  the exact timestamp for version 2, and vector 49 verifies expiry for a newer version.
+- The expiry order is clear. The earlier questions about UTF-8 in a newer version's
+  suffix (§§4, 5.2, 5.6) and revocation-list decoding (§3.3) remain open.

@@ -124,8 +124,9 @@ alice namespaces="git" ssh-ed25519 AAAAC3Nza... optional comment
 
 ### 3.3 `.relevo/revoked_keys`
 
-Lines `<keytype> <base64> [comment]`, with the same whitespace, blank-line and comment rules
-as 3.2. When the mailbox has no `revoked_keys`, it adds no revocations. **Delivery stops
+Lines `<keytype> <base64> [comment]`, decoded and parsed with the same rules as 3.2
+(invalid bytes replaced, then whitespace, blank lines and comments; the same key types).
+A replaced character in the key type or the base64 makes the line invalid. When the mailbox has no `revoked_keys`, it adds no revocations. **Delivery stops
 entirely** when:
 
 - the mailbox's `revoked_keys` exists but is not a regular file (mode `100644`) of at most
