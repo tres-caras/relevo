@@ -21,6 +21,18 @@ class TestV2Basics(World2):
         self.assertIsNone(self.hook("bob"))
         self.assertIn(mid + " (v2)", self.log("bob"))
 
+    def test_v2_01b_show_rereads_a_read_v2_message(self):
+        mid = self.put2("alice", "bob", "alice", body="read me twice v2\n")
+        self.assertIn("read me twice v2", self.context(self.hook("bob")))   # read by a session
+        self.assertIsNone(self.hook("bob"))
+        out = self.cli("bob", "show", mid).stdout
+        self.assertIn("read me twice v2", out)
+        self.assertIn('from="alice"', out)
+        self.assertIsNone(self.hook("bob"))                                  # still read: not shown again
+        bad = self.put2("mallory", "bob", "mallory", body="held v2\n")
+        self.hook("bob")
+        self.assertNotIn("held v2", self.cli("bob", "show", bad).stdout)
+
     def test_v2_02_the_same_id_in_both_folders_is_shown_once(self):
         from test_relevo import message
         mid, v1 = message("alice", "bob", body="uno\n")

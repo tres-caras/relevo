@@ -1074,8 +1074,8 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         inputs = decision_digest(files, trust, RELEVO_VERSION)
         rec = state["seen"].get(key)
         recheck = False
-        if rec and rec["status"] == "accepted" and rec.get("read"):
-            continue   # read: never shown again, whatever the bytes are now
+        if only is None and rec and rec["status"] == "accepted" and rec.get("read"):
+            continue   # read: never shown again, whatever the bytes are now (`show` re-reads it)
         if ctx.pin is None:
             nopin += 1
             continue
@@ -1672,6 +1672,11 @@ def hook_run(cfg, event, start=None):
         if shown:
             parts.append("new message from " + summarize_senders(shown) if len(shown) == 1
                          else "%d new messages from %s" % (len(shown), summarize_senders(shown)))
+            if event == "SessionStart" and not notice:
+                # Claude has the text, but a session start is not a turn: nothing is said
+                # until the person writes. Without this, it looks as if nothing arrived.
+                parts.append("Claude tells you what it says on your first prompt "
+                             "(for example: what arrived?)")
         reminded = overflow
         if overflow:
             parts.append("up to %d more message%s waiting: read them with /relevo:inbox (%d at a time)"

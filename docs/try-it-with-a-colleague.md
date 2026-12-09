@@ -171,7 +171,10 @@ Approving that prompt is approving the send.
 Bob: start a new session, or just keep working. The plugin checks when a session starts and
 at most once a minute while you write prompts. You'll see a line like
 `Relevo: 1 new message from alice (notify)`, and Claude gets the text as data from Alice.
-To check right away: `/relevo:inbox`.
+At the start of a session Claude doesn't speak first: it tells you on your first prompt
+(for example, "what arrived?"). To check right away: `/relevo:inbox`. A message counts as
+read once a session got it; to read it again, `relevo log` lists the ids and
+`relevo show <id>` prints one.
 
 Try a `suggest` too, for example asking Bob's session to look at a branch. Bob's Claude
 should tell Bob what arrived and wait for him, not go do it.

@@ -766,6 +766,7 @@ class TestVolume(World):
         self.assertEqual(self.bodies(self.context(out), "m"), ["m0", "m1", "m2", "m3", "m4"])
         self.assertTrue(self.context(out).startswith("Relevo: 5 new messages,"))
         self.assertIn("5 new messages from alice (5 notify)", out["systemMessage"])
+        self.assertIn("on your first prompt", out["systemMessage"])
         self.assertIn("up to 7 more messages waiting: read them with /relevo:inbox", out["systemMessage"])
         self.assertIn("not shown here; your user can read them with /relevo:inbox", self.context(out))
         self.assertIsNone(self.hook("bob", HOOK_PROMPT))           # no batch on every prompt
