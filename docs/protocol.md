@@ -10,15 +10,15 @@ vectors.
 The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 **Two layers.** Sections 3 to 5 are a *transport*: a git mailbox, a signed message, and how
-a client checks it. Under them is a *receiving profile*, which sections 6 and 7 and the
-first rule of section 8 state for this transport: only text whose author, recipient and
-context, validity and novelty were checked outside the model reaches the model; it is
-framed as data and says who verifiably wrote it; the agent does not act on it; and the
-person decides each send, seeing the recipient, the level and the exact text. Sections 6
-and 7 name this transport's means (a signer fingerprint, the checks of section 5). Over
-another channel the same rules hold with that channel's equivalent checks, made outside the
-model: who wrote the text, that it is for this reader and this context, that it is still
-valid, and that it was not seen before (section 12).
+a client checks it. On top of it is a *receiving profile*, which sections 6 and 7 and the
+first rule of section 8 state for this transport: text reaches the model only after it
+passed every check, made outside the model, of its author, recipient and context, validity
+and novelty; it is framed as data and says who verifiably wrote it; the agent does not act
+on it; and the person decides each send, seeing the recipient, the level and the exact
+text. Sections 6 and 7 name this transport's means (a signer fingerprint, the checks of
+section 5). Over another channel the same rules hold with that channel's equivalent checks,
+made outside the model: who wrote the text, that it is for this reader and this context,
+that it is still valid, and that it was not seen before (section 12).
 
 ## Contents
 
