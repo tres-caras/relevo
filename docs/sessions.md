@@ -41,7 +41,7 @@ finds it missing, and a damaged record is ignored. Records go after 60 days.
 | Where it is checked | What happens |
 |---|---|
 | In the session that asked (its hook, or its MCP inbox) | Delivered as usual. After the message, a line in the client's words: "bob says this answers your message …, which you sent from this session". The person sees "marked as a reply to what this session sent". |
-| In another Claude Code session, while that session may still be open | Not delivered there. Each session the person types in says so once (since 0.6; before, only the first one did). The person sees: a reply from bob to what you asked from `billing` at 15:01 ("Beto, ¿la tabla de facturas…"): waiting there. Claude is told who answered, from which folder and when the question was sent, never the reply's text nor the question's words (they may quote someone else), and asks whether to read it here with `/relevo:inbox` or leave it for that session. If a long message leaves no room for that note within the 8000 characters, it comes on the next prompt. |
+| In another Claude Code session, while that session may still be open | Not delivered there. Each session the person types in says so once (since 0.6; before, only the first one did). The person sees: a message from bob that says it answers what you asked from `billing` at 15:01 ("Beto, ¿la tabla de facturas…"): waiting there. Claude is told who answered, from which folder and when the question was sent, never the reply's text nor the question's words (they may quote someone else), and asks whether to read it here with `/relevo:inbox` or leave it for that session. If a long message leaves no room for that note within the 8000 characters, the note goes first and the message comes on the next prompt. |
 | Anywhere, once that session is gone | Delivered, with the same line, saying from which session and folder the question was sent. |
 | `/relevo:inbox`, or `relevo_inbox` through MCP | Always shows it: the person asked to read. The same line says where it belongs. |
 
@@ -84,7 +84,8 @@ id: it is in the message's delimiter. The confirmation dialog shows it ("Answers
   `/relevo:inbox` before they are verified (as since 0.4), replies included: they are not
   held or announced; `/relevo:inbox` shows them with the line saying what they answer.
 - **Announce forever.** One held reply is announced in at most 200 sessions, and at most 200
-  held replies are tracked; past that, the oldest go.
+  held replies are tracked; past that, the oldest are forgotten, and may be held and
+  announced again.
 - **Threads.** `re` points to one message; there is no thread id and no history view.
 - **Hide anything.** Every session of the same person can read every message with
   `/relevo:inbox`; holding is about where a message appears first, not about who may read

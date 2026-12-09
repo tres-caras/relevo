@@ -1403,7 +1403,7 @@ def waiting_note(msgs, now):
     items = []
     for m in msgs[:3]:
         o = m["origin"]
-        items.append("a reply from %s to what you asked %s%s" % (
+        items.append("a message from %s that says it answers what you asked %s%s" % (
             m["from"], "from %s " % o["dir"] if o.get("dir") else "", asked_what(o, now, words=True)))
     if len(msgs) > 3:
         items.append("%d more" % (len(msgs) - 3))
@@ -1870,7 +1870,7 @@ def hook_run(cfg, event, start=None):
             shown.append(m)
         if shown and wait_ctx and \
                 len(frame(shown, "x" * NOTE_ROOM, notice)) + len(wait_ctx) + 2 > HOOK_MAX_CHARS:
-            fresh_wait, wait_ctx = [], ""   # no room beside this message: said on the next prompt
+            shown = []   # no room beside this long message: it comes on the next prompt, the note now
         if fresh_wait:
             notes.append(waiting_note(fresh_wait, now))
         # Files git failed on are tried again at the next fetch, not on every prompt.

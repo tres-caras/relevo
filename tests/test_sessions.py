@@ -72,7 +72,7 @@ class Sessions(World2):
         asked, reply = self.ask_and_answer()
         other = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
         self.assertNotIn("the answer is 42", json.dumps(other))
-        self.assertIn('a reply from bob to what you asked from billing at ', other["systemMessage"])
+        self.assertIn('a message from bob that says it answers what you asked from billing at ', other["systemMessage"])
         self.assertIn('("what is the answer?"): waiting there', other["systemMessage"])
         again = self.hook_in("alice", "S2", "web", "UserPromptSubmit")    # told once, not on every prompt
         self.assertNotIn("waiting there", json.dumps(again))
@@ -348,7 +348,8 @@ class Sessions(World2):
         for sid, folder in (("S2", "web"), ("S3", "docs")):
             out = self.hook_in("alice", sid, folder, "UserPromptSubmit")
             self.assertIn("waiting there", out["systemMessage"])
-            self.assertIn('a reply from bob to what you asked from billing at ', out["systemMessage"])
+            self.assertIn('a message from bob that says it answers what you asked from billing at ',
+                          out["systemMessage"])
             self.assertIn('("what is the answer?")', out["systemMessage"])   # the person recognises it
             ctx = self.context(out)
             self.assertIn("verified reply is waiting for another of your user's sessions", ctx)
@@ -390,18 +391,25 @@ class Sessions(World2):
         self.assertEqual(state["routing"], {"m2:" + reply: int(state["sessions"]["S1"]["at"]) - 60})   # same hold
         self.assertEqual(state["routing_told"], ["m2:" + reply])   # 0.5's own key is left as it was
 
-    def test_s29_no_room_beside_a_long_message_means_the_next_prompt(self):
+    def test_s29_with_no_room_beside_a_long_message_the_note_goes_first(self):
         asked, reply = self.ask_and_answer()
         self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"L" * 7000 + b"\n")
-        first = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"M" * 7000 + b"\n")
+        first = self.hook_in("alice", "S2", "web", "UserPromptSubmit")   # the note first, whatever waits
         ctx = self.context(first)
-        self.assertIn("LLLL", ctx)
-        self.assertNotIn("waiting for another of your user's sessions", ctx)
-        self.assertLessEqual(len(ctx), 8000)
-        self.assertNotIn("waiting there", first["systemMessage"])
-        second = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
-        self.assertIn("waiting for another of your user's sessions", self.context(second))
-        self.assertIn("waiting there", second["systemMessage"])
+        self.assertIn("waiting for another of your user's sessions", ctx)
+        self.assertIn("waiting there", first["systemMessage"])
+        self.assertNotIn("LLLL", ctx)
+        self.assertNotIn("MMMM", ctx)
+        self.assertIn("2 more messages waiting", first["systemMessage"])
+        got = ""
+        for _ in range(2):   # then the long ones, one per prompt, each within the limit
+            ctx = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+            self.assertLessEqual(len(ctx), 8000)
+            self.assertNotIn("waiting for another", ctx)
+            got += ctx
+        self.assertIn("LLLL", got)
+        self.assertIn("MMMM", got)
 
     def test_s30_a_reply_stops_being_announced_after_the_cap(self):
         asked, reply = self.ask_and_answer()
