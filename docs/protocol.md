@@ -203,15 +203,15 @@ failing step decides. Each outcome is one of: **accepted**, **expired**, **held*
 5. `to` equals the receiver's principal; `mailbox` equals the receiver's **local pin**;
    `id` equals `<name>`, and the file sits at exactly `msg/<to>/<id>.md`. Otherwise:
    rejected. If the local pin is missing or malformed, no message is delivered at all.
-6. If `now ≥ expires`: **expired**, whatever the version; nothing from it is shown.
-   Otherwise, if the version is greater than 2: **newer**. The person is told that a message
-   needs a newer client; nothing from it is shown.
+6. If the version is greater than 2: **expired** if `now ≥ expires`, otherwise **newer** (the
+   person is told that a message needs a newer client). Nothing from it is shown either way,
+   and steps 7 to 9 don't apply: the rest of a newer format is not read.
 7. The rest of version 2 parses strictly. Otherwise: rejected.
 8. `created` is at most 300 seconds after `now`; `expires` is after `created` and at most
-   30 days (2592000 seconds) after it, both bounds included. Otherwise: rejected. (Expiry
-   itself was checked at step 6.) Times are whole seconds in UTC; a date that does not exist
+   30 days (2592000 seconds) after it, both bounds included. Otherwise: rejected, even if
+   the message has also expired. Times are whole seconds in UTC; a date that does not exist
    (February 30th, hour 24, second 60) does not match the time format.
-9. **accepted**.
+9. If `now ≥ expires`: **expired**, not shown. Otherwise: **accepted**.
 
 **Replay.** The receiver records every decided id. An id is shown at most once. A copy of a
 real message under another path, another recipient or another mailbox fails step 5. A
