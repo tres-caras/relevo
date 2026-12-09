@@ -209,16 +209,30 @@ def run_git(args, git_dir=None, cfg=(), input=None, timeout=30, env_extra=None,
         env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
     if env_extra:
         env.update(env_extra)
-    kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
     if GIT_DEADLINE is not None:
         timeout = min(timeout, max(0.1, GIT_DEADLINE - time.monotonic()))
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           timeout=timeout, env=env, **kw)
-    except subprocess.TimeoutExpired:
-        raise GitError("git %s timed out" % args[0])
-    except OSError as e:
+        # Unattended, git runs in its own process group, and a timeout kills the whole group
+        # (ssh and helpers included), so nothing outlives the bound. A person's init/trust
+        # keep the terminal, so ssh can ask for a passphrase.
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                             start_new_session=BATCH, stdin=subprocess.PIPE if input is not None
+                             else subprocess.DEVNULL)
+    except OSError:
         raise GitError("cannot run git")
+    try:
+        out, err = p.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            if BATCH:
+                os.killpg(p.pid, signal.SIGKILL)
+            else:
+                p.kill()
+        except OSError:
+            pass
+        p.communicate()
+        raise GitError("git %s timed out" % args[0])
+    p.stdout, p.stderr = out, err
     if check and p.returncode != 0:
         err = p.stderr.decode("utf-8", "replace").strip().splitlines()
         raise GitError("git %s failed (exit %d)" % (args[0], p.returncode),
@@ -357,7 +371,13 @@ class Cfg:
                 assert isinstance(self.data[k], str)
             assert PRINCIPAL_RE.fullmatch(self.data["me"])
             assert BRANCH_RE.fullmatch(self.data["branch"]) and ".." not in self.data["branch"]
-            assert self.data.get("min_format", 1) in (1, 2)
+            d = self.data
+            assert type(d.get("min_format", 1)) is int and d.get("min_format", 1) in (1, 2)
+            assert d.get("delivery", "full") in ("full", "notice")
+            assert d.get("trigger", "prompt") in TRIGGERS
+            ps = d.get("poll_seconds", 60)
+            assert type(ps) is int and 15 <= ps <= 3600
+            assert "mailbox_id" not in d or isinstance(d["mailbox_id"], str)
         except Exception:
             raise Fail("%s is unreadable or invalid; run `relevo init` again" % self.path)
         return self
@@ -381,8 +401,7 @@ class Cfg:
 
     @property
     def trigger(self):
-        v = self.data.get("trigger", "prompt")
-        return v if v in TRIGGERS else "prompt"
+        return self.data.get("trigger", "prompt")
 
     @property
     def tip_ref(self):
@@ -789,7 +808,8 @@ def verify_v2(ctx, cand):
     if version > 2:
         # A newer format with a good envelope: never shown, never rejected for good.
         return {"newer": version, "id": head["id"], "from": frm, "signer": signer,
-                "expires": head["expires"], "expired": head["expires_ts"] <= ctx.now}
+                "expires": head["expires"], "expires_ts": head["expires_ts"],
+                "expired": head["expires_ts"] <= ctx.now}
     h = parse_v2_rest(head, lines)
     # 6. dates, as in v1
     if h["created_ts"] > ctx.now + CLOCK_SKEW:
@@ -1051,7 +1071,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
             elif st_ == "accepted":
                 if skip_announced and rec.get("announced") and rec.get("files") == files:
                     continue
-            elif rec.get("inputs") == inputs:
+            elif rec.get("inputs") == inputs and not (st_ == "newer" and rec.get("expires_ts", 0) <= now):
                 if st_ == "newer":
                     res.newer.append(key)
                 continue
@@ -1069,12 +1089,6 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         for k in [k for k, r in state["seen"].items()
                   if k.startswith("m2:") and k not in res.present and not r.get("read")]:
             del state["seen"][k]
-        extra = len(state["seen"]) - SEEN_CAP
-        if extra > 0:
-            old = sorted((r.get("at", ""), k) for k, r in state["seen"].items()
-                         if k.startswith("m2:") and r["status"] in ("rejected", "expired", "newer"))
-            for _, k in old[:extra]:
-                del state["seen"][k]
     trouble = [k for k in trouble if k in res.present]
     if only is None and len(candidates) > 1:
         # Display order. Best effort and bounded: on any failure, file-name order.
@@ -1104,6 +1118,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
                 c["recheck"], c["key"] in trouble, c["key"][3:19] if c["v"] == 2 else c["key"][:16], c["v"], c["n"]))
         else:
             candidates = v2
+    accepted_ids = set()
     for c in candidates:
         key, recheck = c["key"], c["recheck"]
         if (limit is not None and len(res.accepted) >= limit) or \
@@ -1161,14 +1176,28 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
             res.expired.append((key, msg["from"]))
             continue
         if "newer" in msg:
-            record(state, key, "newer", msg["signer"], "format %d needs a newer Relevo" % msg["newer"], now, **extra)
+            record(state, key, "newer", msg["signer"], "format %d needs a newer Relevo" % msg["newer"], now,
+                   expires_ts=msg["expires_ts"], **extra)
             res.newer.append(key)
             continue
+        if msg["id"] in accepted_ids:
+            # The same id in inbox/ and msg/: one is shown; the other waits and, once that
+            # one is read, is rejected as already delivered.
+            continue
+        accepted_ids.add(msg["id"])
         msg["key"] = key
         if c["v"] == 2:
             msg["files"] = c["files"]
         res.accepted.append(msg)
     state["trouble"] = trouble
+    # Past SEEN_CAP, the oldest msg/ decisions go first, held ones included: losing one only
+    # costs a check again later. Read ids stay: they keep a message from being shown twice.
+    extra = len(state["seen"]) - SEEN_CAP
+    if extra > 0:
+        old = sorted((r.get("at", ""), k) for k, r in state["seen"].items()
+                     if k.startswith("m2:") and r["status"] in ("rejected", "expired", "newer", "held"))
+        for _, k in old[:extra]:
+            del state["seen"][k]
     return res
 
 
@@ -1346,15 +1375,37 @@ def gated_fetch(cfg, kind="ring"):
     ok, t = gate_reserve(cfg, kind)
     if not ok:
         return t
+    global GIT_DEADLINE
     good = False
+    saved = GIT_DEADLINE
+    # One bound for the whole fetch, ending before the reservation does (FETCH_CUT + 2).
+    GIT_DEADLINE = time.monotonic() + FETCH_CUT
     try:
-        fetch_tip(cfg, timeout=FETCH_CUT - 1)
+        fetch_tip(cfg, timeout=FETCH_CUT)
         good = True
     except Fail:
         pass
     finally:
+        GIT_DEADLINE = saved
         gate_finish(cfg, t, good)
     return good
+
+
+def lock_after_reservation(cfg):
+    """state.lock for a command that fetches on its own (/relevo:inbox, show): busy as in 0.1.1
+    when another Relevo process holds the lock; while a ring's reserved fetch is in flight
+    (the lock is free then), wait for it to end, so two fetches never overlap."""
+    end = time.monotonic() + FETCH_CUT + 3
+    while True:
+        lock = Lock(cfg)
+        if not lock.acquire():
+            return None
+        if not reservation_live(load_state(cfg), now_ts()):
+            return lock
+        lock.release()
+        if time.monotonic() >= end:
+            return None
+        time.sleep(0.3)
 
 
 def cmd_ring(args):
@@ -1400,6 +1451,12 @@ def parent_ok(chain):
 
 def serve_ring(cfg, end, chain):
     while time.monotonic() < end and parent_ok(chain) and ring_pending(cfg):
+        try:
+            cfg = Cfg().load()   # `relevo set trigger prompt` stops a waiter that is waiting
+        except Fail:
+            return
+        if cfg.trigger != "doorbell":
+            return
         r = gated_fetch(cfg, "ring")
         if r is True or r is False:
             continue   # a failure falls under the backoff, which the gate enforces
@@ -1496,7 +1553,8 @@ def hook_run(cfg, event, start=None):
         doorbell = cfg.trigger == "doorbell"
         # A ring newer than the last successful fetch is fetched at once (no FileChanged hook
         # needed); a fetch reserved by a ring waiter in flight is never doubled.
-        rang = doorbell and ring_pending(cfg, state) and backoff_until(state) <= now
+        rang = doorbell and ring_pending(cfg, state) and backoff_until(state) <= now and \
+            now - state.get("last_ring_attempt", 0) >= RING_MIN
         busy = reservation_live(state, now)
         fresh = None
         if busy or (event == "UserPromptSubmit" and now - state.get("last_attempt", 0) < poll and not rang):
@@ -1527,6 +1585,8 @@ def hook_run(cfg, event, start=None):
                 return
         else:
             state["last_attempt"] = now
+            if rang:
+                state["last_ring_attempt"] = now
             try:
                 tip = fetch_tip(cfg, timeout=8)
             except Fail as e:
@@ -1706,8 +1766,8 @@ def cmd_inbox(args):
     printed = False
     try:
         cfg = Cfg().load()
-        lock = Lock(cfg)
-        if not lock.acquire():
+        lock = lock_after_reservation(cfg)
+        if lock is None:
             return say_inbox(args, "Relevo is busy in another session; try again in a moment.")
         try:
             state = load_state(cfg)
@@ -2159,8 +2219,8 @@ def cmd_show(args):
     Fail closed: if the fetch fails, nothing is printed. Exits 0 (it may run from a skill)."""
     try:
         cfg = Cfg().load()
-        lock = Lock(cfg)
-        if not lock.acquire():
+        lock = lock_after_reservation(cfg)
+        if lock is None:
             print("Relevo is busy in another session; try again in a moment.")
             return 0
         try:

@@ -21,6 +21,27 @@ class TestV2Basics(World2):
         self.assertIsNone(self.hook("bob"))
         self.assertIn(mid + " (v2)", self.log("bob"))
 
+    def test_v2_02_the_same_id_in_both_folders_is_shown_once(self):
+        from test_relevo import message
+        mid, v1 = message("alice", "bob", body="uno\n")
+        self.forge({"inbox/bob/%s.md" % mid: ("100644", v1)}, key=self.keys["alice"])
+        self.put2("alice", "bob", "alice", mid=mid, body="dos\n")
+        shown = json.dumps(self.hook("bob")) + json.dumps(self.hook("bob")) + json.dumps(self.hook("bob"))
+        self.assertEqual(shown.count('id=\\"%s\\"' % mid), 1, shown)
+        self.assertIn("already delivered", self.log("bob"))
+
+    def test_v2_03_a_newer_record_is_dropped_once_it_expires(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        mid = self.put2("alice", "bob", "alice", version=3, body="futuro\n",
+                        created=now - timedelta(minutes=1), expires=now + timedelta(seconds=3))
+        self.assertIn("newer Relevo", self.hook("bob")["systemMessage"])
+        time.sleep(4)
+        out = self.hook("bob")
+        self.assertNotIn("newer Relevo", json.dumps(out or {}))
+        st = json.loads((self.tmp / "bob" / "state.json").read_text())
+        self.assertEqual(st["seen"]["m2:" + mid]["status"], "expired")
+
 
 GATE_SCRIPT = r"""
 import importlib.machinery, importlib.util, sys, time
@@ -259,6 +280,58 @@ class TestDoorbell(World2):
         later = json.dumps(self.hook("bob", HOOK_PROMPT) or {}) + json.dumps(self.hook("bob") or {})
         for i in range(3):
             self.assertEqual((shown + later).count("carrera %d" % i), 1, (i, shown, later))
+
+    def test_v2_34_inbox_waits_for_a_reserved_fetch_instead_of_overlapping_it(self):
+        self.put2("alice", "bob", "alice", body="en espera\n")
+        self.edit_state("bob", fetch_reserved={"pid": 1, "start": time.time(), "deadline": time.time() + 2})
+        t = time.monotonic()
+        p = self.cli("bob", "inbox")
+        self.assertGreater(time.monotonic() - t, 1.5)
+        self.assertIn("en espera", p.stdout)
+
+    def test_v2_35_a_prompt_does_not_bypass_the_ring_minimum(self):
+        self.set_cfg("bob", trigger="doorbell")
+        self.hook("bob")
+        self.put2("alice", "bob", "alice", body="muy seguido\n")
+        self.edit_state("bob", last_ring_attempt=time.time() - 2)
+        self.ring("bob")
+        self.assertIsNone(self.hook("bob", HOOK_PROMPT))           # inside 10 s: no fetch
+        self.edit_state("bob", last_ring_attempt=time.time() - 11)
+        self.assertIn("muy seguido", self.context(self.hook("bob", HOOK_PROMPT)))
+        self.assertGreater(self.state("bob")["last_ring_attempt"], time.time() - 5)   # counted
+
+    def test_v2_36_a_waiting_waiter_stops_when_the_trigger_goes_back_to_prompt(self):
+        self.set_cfg("bob", trigger="doorbell")
+        self.hook("bob")
+        self.edit_state("bob", failures=5, last_failure=time.time())   # backoff: minutes away
+        ring = self.ring("bob")
+        p = subprocess.Popen([CLI, "hook"], env=self.env("bob"), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdin.write(file_changed(ring).encode())
+        p.stdin.close()
+        time.sleep(1.5)
+        self.assertIsNone(p.poll())                                  # it is waiting
+        self.set_cfg("bob", trigger="prompt")
+        self.assertEqual(p.wait(timeout=10), 0)
+        p.stdout.close()
+        p.stderr.close()
+
+    def test_v2_37_malformed_settings_fail_closed(self):
+        self.put2("alice", "bob", "alice", body="nada\n")
+        good = (self.tmp / "bob" / "config.json").read_text()
+        for bad in ({"min_format": True}, {"delivery": "loud"}, {"trigger": "wake"}, {"poll_seconds": -1},
+                    {"mailbox_id": 7}):
+            (self.tmp / "bob" / "config.json").write_text(good)
+            self.set_cfg("bob", **bad)
+            out = self.hook("bob")
+            self.assertNotIn("nada", json.dumps(out))
+            self.assertIn("nothing delivered", out["systemMessage"])
+        # A malformed pin string is not an error: it only stops format 2.
+        (self.tmp / "bob" / "config.json").write_text(good)
+        self.set_cfg("bob", mailbox_id="NOT-HEX")
+        out = self.hook("bob")
+        self.assertNotIn("nada", json.dumps(out))
+        self.assertIn("no mailbox id is pinned", out["systemMessage"])
 
     # ---- settings and commands ----------------------------------------------------------
     def test_v2_31_set_trigger_and_min_format(self):
