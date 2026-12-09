@@ -774,10 +774,14 @@ adds.
   over the exact bytes of the file, with the same key that signs the commit. Both go in one
   signed commit. The size limits apply with the longer header, and the signature must fit in
   8192 bytes.
-- **The floor and the pin are read again before each push attempt,** and every command that
-  changes `config.json` (`send`, `set`, `trust`, `reset-mailbox-id`) re-reads it under its
-  own lock (`config.lock`) and changes only its keys, so a command that loaded the config
-  earlier can't undo a raised floor. `sender_format` and `min_format` only go up there too.
+- **Each push attempt decides in one step under `config.lock`:** it reads the floor and the
+  pin as they are now, checks them against the tip it is about to build on, and raises the
+  floor. The message is built with that same pin, and a retry after the pin changed builds
+  and signs it again. Every other command that changes `config.json` (`set`, `trust`,
+  `reset-mailbox-id`) re-reads it under the same lock and changes only its keys, so a
+  command that loaded the config earlier can't undo a raised floor; `sender_format` and
+  `min_format` only go up there too. A send that decided before another one raised the
+  floor may still push format 1: it decided first.
 - **A `.relevo/mailbox` that is there but is not a regular file, or is too large,** counts as
   malformed, not as missing.
 - **Keys:** a path to a key file, or git's `key::<public key>` for a key held by the agent.
@@ -805,7 +809,10 @@ send that had loaded its config before another send raised the floor could still
 format 1; a `relevo set` or a mailbox id pin that had loaded the config earlier could write
 the floor back down; a `.relevo/mailbox` too large to read, or a folder, counted as missing;
 `key::` keys failed to sign format 2. It also pointed at tests that did not prove what they
-said (a dry run that could have fetched; no 0.2.0 receiver); those were rewritten. Not
+said (a dry run that could have fetched; no 0.2.0 receiver); those were rewritten. A second
+pass confirmed those fixes and found three narrower races, also fixed with tests: the format
+decision and the raise of the floor were two steps, and a retry could reuse a message built
+and signed for the previous pin, or build one with a pin it had not checked. Not
 covered by a test: a signature over 8192 bytes (no usual key makes one) and a passphrase
 prompt.
 

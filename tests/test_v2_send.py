@@ -199,8 +199,8 @@ class TestSendV2(SendWorld):
             cfg = m.Cfg().load()   # floor 1 in memory
             self.write_cfg("alice", sender_format=2)   # another send raised it meanwhile
             self.hook("alice")
-            fmt, said = m.sending_format(cfg, m.local_tip(cfg))
-            self.assertEqual((fmt, said), (2, 1))
+            fmt, said, pin = m.decide_format(cfg, m.local_tip(cfg))
+            self.assertEqual((fmt, said, pin), (2, 1, MAILBOX_ID))
             # a command that read the config before the floor rose does not undo it
             stale = m.Cfg().load()
             stale.data["sender_format"] = 1
@@ -210,6 +210,40 @@ class TestSendV2(SendWorld):
             self.assertEqual(self.cfg("alice")["delivery"], "notice")
             m.update_config(stale, sender_format=1)
             self.assertEqual(self.cfg("alice")["sender_format"], 2, "it never goes down")
+        finally:
+            del os.environ["RELEVO_HOME"]
+
+    def test_v2_78_a_retry_after_a_new_pin_builds_and_signs_for_the_new_id(self):
+        self.set_format(2)
+        self.hook("alice")
+        m = load_module()
+        os.environ["RELEVO_HOME"] = str(self.tmp / "alice")
+        try:
+            cfg = m.Cfg().load()
+            tip_a = m.local_tip(cfg)
+            self.set_format(2, mid=OTHER_ID)   # the team changed the id...
+            self.hook("alice")
+            tip_b = m.local_tip(cfg)
+            seen = []
+
+            def fake_publish(cfg_, make_files, message, attempts=5):
+                seen.append(make_files(tip_a))                  # first attempt, pin A; the push "fails"
+                self.write_cfg("alice", mailbox_id=OTHER_ID)    # ...and the person ran reset-mailbox-id
+                seen.append(make_files(tip_b))
+                return "0" * 40, 2
+
+            m.publish = fake_publish
+            m.send_message(cfg, "bob", "notify", b"reintento\n")
+            first = [v for k, v in seen[0].items() if k.endswith(".md")][0].decode()
+            second = [v for k, v in seen[1].items() if k.endswith(".md")][0].decode()
+            self.assertIn("mailbox: " + MAILBOX_ID, first)
+            self.assertIn("mailbox: " + OTHER_ID, second)
+            self.assertNotEqual([v for k, v in seen[0].items() if k.endswith(".sig")],
+                                [v for k, v in seen[1].items() if k.endswith(".sig")])
+            # and a pin that does not match the tip is refused, never built
+            self.write_cfg("alice", mailbox_id=MAILBOX_ID)
+            with self.assertRaises(m.Fail):
+                m.decide_format(cfg, tip_b)
         finally:
             del os.environ["RELEVO_HOME"]
 

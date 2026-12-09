@@ -7,6 +7,7 @@ pinned. See docs/design.md: that file is the specification.
 Python 3.9+, standard library only. git and ssh-keygen must be on PATH.
 """
 import argparse
+import contextlib
 import base64
 import datetime as dt
 import fcntl
@@ -1936,7 +1937,6 @@ def sending_format(cfg, tip):
     Fails closed: a malformed `.relevo/mailbox` or a format this client can't write stops
     sending, and format 2 needs the local mailbox pin, matching the mailbox's id. There is no
     falling back to format 1."""
-    cfg.load()   # the floor and the pin as they are now: another command may have changed them
     where = path_state(cfg.mailbox, tip, MAILBOX_PATH)
     said, repo_id = None, None
     if where != "absent":
@@ -1961,12 +1961,19 @@ def sending_format(cfg, tip):
     return fmt, said
 
 
-def update_config(cfg, **changes):
-    """Change some keys of config.json under its own lock, re-reading the file first, so two
-    commands that change different keys never undo each other. `sender_format` and
-    `min_format` only go up here, whatever the caller read before."""
+@contextlib.contextmanager
+def config_lock(cfg):
+    """Every change to config.json happens under this lock (`relevo init` creates the file)."""
     with open(str(cfg.home / "config.lock"), "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def update_config(cfg, **changes):
+    """Change some keys of config.json under its lock, re-reading the file first, so two
+    commands that change different keys never undo each other. `sender_format` and
+    `min_format` only go up here, whatever the caller read before."""
+    with config_lock(cfg):
         data = json.loads(cfg.path.read_text())
         for k, v in changes.items():
             old = data.get(k)
@@ -1977,10 +1984,20 @@ def update_config(cfg, **changes):
     cfg.load()
 
 
-def raise_sender_floor(cfg, fmt):
-    """Record that this client has seen `fmt`: the floor only goes up."""
-    if fmt > cfg.sender_format:
-        update_config(cfg, sender_format=fmt)
+def decide_format(cfg, tip):
+    """One step under the config lock: read the floor and the pin as they are now, decide the
+    format against `tip`, and raise the floor to it. A send that decides after another one
+    raised the floor sees the raised floor. Returns (format, what the mailbox says, the pin
+    the decision was checked against): the message is built with that same pin."""
+    with config_lock(cfg):
+        cfg.load()
+        fmt, said = sending_format(cfg, tip)
+        if fmt > cfg.sender_format:
+            data = dict(cfg.data)
+            data["sender_format"] = fmt
+            atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
+            cfg.data = data
+        return fmt, said, cfg.mailbox_pin
 
 
 def sign_v2(cfg, data):
@@ -2009,11 +2026,12 @@ def sign_v2(cfg, data):
     return sig
 
 
-def message_file(fmt, cfg, to, mid, created, expires, level, body):
-    """The bytes of one message file, and its path, in format 1 (`inbox/`) or 2 (`msg/`)."""
+def message_file(fmt, cfg, to, mid, created, expires, level, body, pin=None):
+    """The bytes of one message file, and its path, in format 1 (`inbox/`) or 2 (`msg/`,
+    bound to `pin`, the mailbox id the format decision was checked against)."""
     if fmt == 2:
         text = "relevo: 2\nmailbox: %s\nfrom: %s\nto: %s\nid: %s\nexpires: %s\ncreated: %s\nlevel: %s\n---\n%s" % (
-            cfg.mailbox_pin, cfg["me"], to, mid, iso(expires), iso(created), level, body)
+            pin, cfg["me"], to, mid, iso(expires), iso(created), level, body)
         path = "msg/%s/%s.md" % (to, mid)
     else:
         text = "---\nfrom: %s\nto: %s\nid: %s\ncreated: %s\nexpires: %s\nlevel: %s\n---\n%s" % (
@@ -2057,7 +2075,7 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
             fmt, _ = sending_format(cfg, local_tip(cfg))
         except Fail as e:
             raise Fail("%s (dry run, against the last fetched mailbox)" % shown(e))
-        _, text, _ = message_file(fmt, cfg, to, mid, created, created + secs, level, body)
+        _, text, _ = message_file(fmt, cfg, to, mid, created, created + secs, level, body, cfg.mailbox_pin)
         print("Would send to %s (level %s, format %d), id %s:\n%s" % (to, level, fmt, mid, text))
         return 0
     pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
@@ -2066,19 +2084,19 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
     built = {}
 
     def make_files(tip):
-        fmt, said = sending_format(cfg, tip)
-        raise_sender_floor(cfg, fmt)
+        fmt, said, pin = decide_format(cfg, tip)
         if said is not None and said < fmt:
             eprint("warning: the mailbox says format %d, but you already sent format %d; it never goes back"
                    % (said, fmt))
-        if fmt not in built:
-            path, _, data = message_file(fmt, cfg, to, mid, created, created + secs, level, body)
+        key = (fmt, pin if fmt == 2 else None)   # a retry after a new pin builds and signs again
+        if key not in built:
+            path, _, data = message_file(fmt, cfg, to, mid, created, created + secs, level, body, pin)
             files = {path: data}
             if fmt == 2:
                 files[path[:-3] + ".sig"] = sign_v2(cfg, data)
-            built[fmt] = files
+            built[key] = files
         built["last"] = fmt
-        return built[fmt]
+        return built[key]
 
     commit, tries = publish(cfg, make_files, "relevo: message %s to %s" % (mid, to))
     if tries > 1:
