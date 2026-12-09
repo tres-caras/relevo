@@ -4,6 +4,8 @@
 follows [design.md](design.md) (v0.1), and the limits in the README are the ones that apply
 today. This is a proposal for review. It was corrected after a review by another agent
 (18 points, table in section 10). The feasibility tests for `wake` are in the appendix.
+A second, independent review found the format v2 rules a sound basis to implement. `wake`
+is not ready yet: section 9 lists what has to be settled first.
 
 ## Contents
 
@@ -255,16 +257,35 @@ Rules that connect them:
 Trigger | wake off | wake on
 ---|---|---
 `prompt` | The hook on SessionStart and UserPromptSubmit, at most once every `poll_seconds` (60 s by default). This is today's behaviour. | Same as off: wake has nothing to do.
-`poll` | A background watcher (section 8) runs `ls-remote` and fetches when the tip changes. It verifies and records the result, but marks nothing read and shows nothing. The next prompt delivers without waiting out `poll_seconds`. No turn starts. | The watcher does the same. When a new verified message for this person appears and the arming rules hold (section 9), it records the message as announced and ends with exit 2 and the fixed notice.
-`doorbell` | `relevo ring` updates `RELEVO_HOME/ring`. The `FileChanged` hook (below) fetches and verifies through the gate, and the next prompt delivers without waiting out `poll_seconds`. Without that hook, the next hook sees a ring newer than its last fetch and fetches at once. No turn starts. | The same `FileChanged` hook, run with `asyncRewake`, fetches and verifies. If the arming rules hold (section 9), it records the message as announced and exits 2 with the fixed notice. No process has to stay running.
+`poll` | A background watcher (section 8) runs `ls-remote` and fetches when the tip changes. It verifies and records the result, but marks nothing read and shows nothing. The next prompt delivers without waiting out `poll_seconds`. No turn starts. | The watcher does the same. When a new verified message for this person appears and the arming rules hold (section 9), it goes through the last step before a wake (section 9) and ends with exit 2 and the fixed notice.
+`doorbell` | `relevo ring` updates `RELEVO_HOME/ring`. The `FileChanged` hook (below) fetches and verifies through the gate, and the next prompt delivers without waiting out `poll_seconds`. Without that hook, the next hook sees a ring newer than its last fetch and fetches at once. No turn starts. | The same `FileChanged` hook, run with `asyncRewake`, fetches and verifies. If the arming rules hold (section 9), it goes through the last step before a wake and exits 2 with the fixed notice. Nothing stays running between rings.
 
 **One gate for every fetch.** Every fetch, whoever starts it (hook, watcher or ring), goes
-through the same gate. The gate runs under `state.lock`, in a short transaction that does
-not wait for the lock, and it reads and updates `state.json`:
+through the same gate. The gate is a short transaction under `state.lock` that does not
+wait for the lock. It reads and updates these fields of `state.json`:
 
-- `last_fetch` and `last_ring_fetch`;
-- the doorbell minimum, 10 seconds between ring-triggered fetches;
-- the failure backoff, doubling from 30 seconds up to 10 minutes and reset by a success.
+- `fetch_reserved`: the fetch in flight, if any, with its holder's pid, its start and its
+  deadline (the 13-second hard cut);
+- `last_attempt`: when the last fetch started, whatever its outcome;
+- `last_success`: when the last fetch that succeeded started;
+- `last_ring_attempt`, for the doorbell minimum of 10 seconds between ring-triggered
+  fetches;
+- the failure count, for the backoff, which doubles from 30 seconds up to 10 minutes and is
+  reset by a success.
+
+**The fetch is reserved before the lock is released.** In one transaction the gate checks
+that there is no live reservation, that the interval since `last_attempt` has passed (for a
+ring, also the 10 seconds since `last_ring_attempt`) and that the backoff allows a fetch. If
+so, it writes `fetch_reserved` and the attempt time, releases the lock and fetches. A second
+session can't pass in between: it sees the reservation. A reservation past its deadline is
+stale (its holder was killed), and the next gate may take it.
+
+**Attempts and successes are recorded apart.** When the fetch ends, a second short
+transaction clears the reservation and records the outcome. A success sets `last_success`
+and resets the backoff; a failure counts toward the backoff. If that transaction can't get
+the lock, the reservation goes stale at its deadline and the outcome is lost, which costs at
+most one extra fetch. The rate limits count attempts, so a fetch that failed or is still
+running uses up the interval. Only a success can serve a ring (section 8).
 
 ## 8. Triggers: the prompt, polling, the doorbell
 
@@ -303,6 +324,25 @@ channel.
 - **It can't ring too often.** There is a 10-second minimum between fetches it triggers.
   Rings that arrive close together collapse into one: only the ring file's mtime counts.
   When a fetch fails, the backoff above applies.
+- **A ring that meets a closed gate isn't lost.**
+  - **Pending is derived, not stored.** A ring is pending while the ring file's mtime is
+    later than `last_success`, the start of the last successful fetch. Nothing is written
+    when a ring arrives, so a busy lock can't drop one.
+  - **What serves a ring.** Only a successful fetch that started after the ring. A fetch
+    already in flight when the ring arrived doesn't count, and a tie counts as not served.
+  - **The waiter.** The `FileChanged` hook runs in the background. While a ring is pending,
+    it waits for the gate to open (the 10-second minimum or the backoff) and tries again.
+    It stops when the ring is served, when its own deadline passes (15 minutes), or when
+    its parent Claude Code process is gone: a plain background hook can outlive its session
+    (Appendix A, Q1c).
+  - **One waiter per session,** held as an exclusive lock on a file named after the session
+    id, not as a pid record: when a waiter dies, the system releases its lock. A ring that
+    finds the lock taken exits at once; the waiter reads the new mtime. After releasing the
+    lock, the waiter checks once more and takes the lock again if a ring is pending, so a
+    ring that arrives just as it finishes is still served. The gate keeps the waiters of
+    several sessions from fetching at the same time.
+  - **If the waiter gives up,** the ring stays pending, and the next hook that passes the
+    gate serves it: a prompt, or a poll.
 - **Where it comes from is local config.** The person sets up whatever rings it. It never
   comes from the repository or a message, and no remote data picks an adapter.
 - **Relevo opens no port and accepts no connection.** The local interface is the file
@@ -330,8 +370,9 @@ channel.
 Anyone with write access, even without a valid key, can change the tip often, add many
 files or grow the history. Jitter caps none of that. These do:
 
-- Fetches go through the gate: at most one per poll interval, one per 10 seconds from rings,
-  with backoff on failure.
+- Fetches go through the gate (section 7): one at a time across sessions, reserved before
+  the lock is released; at most one attempt per poll interval and one per 10 seconds from
+  rings, with backoff on failure.
 - Each check has the hook's time bounds: an 11-second soft budget and a 13-second hard cut.
   The cut applies to every subprocess, `git` and `ssh-keygen` alike, and kills each one's
   whole process group. Files not verified wait for the next check, as in 0.1.1. Output read
@@ -392,12 +433,31 @@ The watcher arms only when all of these hold:
    - **The gap.** A change made while the session sits idle (Shift+Tab) runs no hook
      (Q4b). A watcher armed in `default` can still fire after the person switched to
      another mode.
-   - **What closes it.** The wake's notice carries a random nonce, which the watcher also
-     writes to `state.json` before it exits. The woken turn fires `UserPromptSubmit` with
-     the wrapped notice as its prompt and the current `permission_mode` (Q3a). Relevo's hook
-     on that event checks the mode. If the prompt carries the nonce and the mode isn't
-     `default` or `plan`, it returns `decision: "block"`, so the woken turn never reaches
-     the model.
+   - **What closes it: a veto that fails closed.** The woken turn fires `UserPromptSubmit`
+     with the wrapped notice as its prompt and the current `permission_mode` (Q3a).
+     Relevo's hook on that event looks for its wake marker, `[wake <nonce>]`. When the
+     marker is there, the hook decides before it renews or cancels the lease, and it
+     returns `decision: "block"` (the turn never reaches the model) unless all of these
+     hold:
+     - the input's `permission_mode` is `default` or `plan`; a missing or unknown one
+       blocks;
+     - it gets `state.lock` within 2 seconds and can read and parse the state;
+     - the lease holds this nonce as its outstanding wake, for this session and the
+       current generation.
+
+     The mode check reads no state, so a busy lock or a broken `state.json` can't let a
+     woken turn through in the wrong mode. When it can write, the hook clears the nonce,
+     whether it allowed the turn or blocked it. A person who types the marker is blocked,
+     which is the safe direction.
+   - **The nonce lasts until it is consumed.** The final transaction (below) writes it into
+     the lease as the outstanding wake. Only two things clear it: the woken turn's hook, or
+     the end of the lease (`SessionEnd`, a cancellation, a stale lease being replaced). A
+     woken turn that arrives after the lease ended finds no nonce and is blocked. While a
+     nonce is outstanding, no new wake is authorized. So if the marker never reaches
+     `UserPromptSubmit` (a delivery during a turn, below), or the hook couldn't write, that
+     session gets that one wake and no more.
+   - **A blocked wake still costs budget,** and its messages stay verified for
+     `/relevo:inbox`.
    - **What the nonce is for.** It lets Relevo recognise its own wake, only to restrict it.
      A turn with the nonce never counts as the person's and never gets message text. A turn
      without it isn't assumed to be the person's either (rule in section 7).
@@ -412,39 +472,46 @@ The watcher arms only when all of these hold:
 
 ### Announced is not read
 
-- **Announced ids.** The watcher marks an id announced (section 6) atomically, before it
-  exits with 2. It wakes only for verified ids that are not announced yet; their text stays
-  available to `/relevo:inbox`. Without this, one pending message plus a writer moving the tip
-  would wake Claude after every `Stop`.
+- **Announced ids.** The watcher marks an id announced (section 6) in the final
+  transaction, before it exits with 2. It wakes only for verified ids that are not
+  announced yet; their text stays available to `/relevo:inbox`. Without this, one pending
+  message plus a writer moving the tip would wake Claude after every `Stop`.
 - **Cooldown.** At least 10 minutes between two wakes of the same session. Messages that
   arrive in between collapse into one notice.
-- **Wake budget.** At most 3 wakes per session. Only the person refills it: a new session
-  (`startup` or `clear`, not `resume` or `compact`), or running `/relevo:inbox`, which
-  Claude can't start on its own (`disable-model-invocation`). A trusted signer who sends a
-  steady stream can't keep Claude busy.
+- **Wake budget.** At most 3 wakes per session, counted by session id. Nothing refills it
+  inside a session; a new session starts with a fresh one. Reading the inbox doesn't
+  refill it: `/relevo:inbox` runs the ordinary `relevo inbox`, which Claude can also run
+  (the guard can be got around), so nothing would prove the person did it. A trusted signer
+  who sends a steady stream can't keep Claude busy. Whether to add a refill the person
+  controls is open (below).
 
 ### The lease, and its lifecycle
 
 - **The lease belongs to the session, not to a hook.**
   - **What it holds.** `watch.lease` records the session id, the pid of that session's
-    Claude Code process, a generation number, the permission mode and when it was last
-    renewed.
+    Claude Code process, a generation number, the permission mode, when it was last
+    renewed, whether that session's last hook was `UserPromptSubmit` or `Stop`, and the
+    outstanding wake nonce, if any.
   - **Renewal.** Every `UserPromptSubmit` and `Stop` of that session renews it, and so does
     the polling watcher on each cycle.
   - **When it's stale.** When that Claude Code process is gone, or the lease hasn't been
     renewed within its expiry (12 hours). A stale lease can be replaced.
-  - **Doorbell sessions have no watcher between rings,** so for them the lease is the whole
-    record of who owns wake.
+  - **Doorbell sessions have no process between rings** (the waiter exits once its ring is
+    served and any wake is decided), so for them the lease is the whole record of who owns
+    wake.
 - **One owner.** Only the session named in the lease can wake: a `FileChanged` hook in any
   other session fetches but never exits 2. A `Stop` from another session doesn't take over
   a live lease.
 - **Cancelling is scoped to the owner.** `SessionEnd`, or a mode change, removes the lease
   only when the session id and generation match. Another session can't cancel the owner.
+  Removing the lease drops its outstanding nonce too.
 - **Short lock transactions.** The watcher verifies outside `state.lock`, against the
   fetched tip as a fixed snapshot. Then it takes the lock briefly to check that the tip and
   the trust inputs it used are still current, and records the results. If they changed, it
   throws its work away. A hook that finds the lock busy skips, as today, so a long check
-  never makes a prompt wait.
+  never makes a prompt wait. The one exception is a prompt that carries the wake marker:
+  that hook waits up to 2 seconds and blocks the turn if it still can't read (arming
+  rule 3).
 - **The polling watcher covers the idle time.** It keeps running until one of these
   happens:
   - it wakes the session;
@@ -454,21 +521,69 @@ The watcher arms only when all of these hold:
 
   During a cooldown it keeps polling but doesn't wake. After a wake, the woken turn's
   `Stop` arms the next watcher, which respects the cooldown that is still running. So an
-  idle session stays covered until the deadline, and the next prompt re-arms.
-- **A ring during a cooldown isn't lost.** The `FileChanged` hook fetches and verifies at
-  once, then waits out the rest of the cooldown in the background (an `asyncRewake` hook
-  can run that long). It checks the arming rules again and wakes for whatever is verified
-  and not yet announced. Only one such wait runs per session, recorded in the lease; more
-  rings during it fold into it. If the session ends or the rules no longer hold, nothing
-  wakes, and the message waits for the person's next prompt or `/relevo:inbox`, as with
-  wake off. In the
+  idle session stays covered until the deadline, and the next prompt re-arms. In the
   tests, a hook that ran past its `timeout` was killed (exit 143) and woke nothing
   (Appendix A, Q1b).
+- **A ring during a cooldown isn't lost.** It uses the same waiter as a ring that meets a
+  closed gate (section 8), one per session. In the lease owner's session, once the ring is
+  served, the waiter also waits out the rest of the cooldown, then goes through the final
+  transaction. If the session ends, the waiter's deadline passes or a check fails, nothing
+  wakes, and the message waits for the person's next prompt or `/relevo:inbox`, as with
+  wake off.
 - **It doesn't outlive its session.** In an interactive session, a background hook kept
   running after the session ended (Appendix A, Q1c). So the watcher checks every cycle that
   its parent is still the Claude Code process that started it, and exits when it isn't.
 - **`FileChanged` input has no `permission_mode`.** A ring therefore uses the mode the lease
   recorded at the last `Stop` or `UserPromptSubmit`.
+
+### The last step before a wake
+
+A watcher, polling or ring waiter, may have worked for minutes on what was true when it
+started. So the decision to exit 2 is one short transaction under `state.lock`, right
+before the exit. It checks again, against the state as it is now:
+
+- the lease exists and names this watcher's session and generation, and its Claude Code
+  process is alive and is this watcher's parent;
+- wake is still `on`, and the trigger is still `poll` or `doorbell`;
+- the mode the lease recorded is `default` or `plan`. The current mode is known only at the
+  next `UserPromptSubmit`, which is why the veto in arming rule 3 exists;
+- the session looks idle: its last hook was `Stop`, not `UserPromptSubmit` (below);
+- the cooldown has passed, the budget has room, and no nonce is outstanding;
+- the tip and the trust inputs the verification used are still current, and the ids it is
+  about to announce are verified and not yet announced.
+
+If all of them hold, the same transaction marks the ids announced, takes one wake from the
+budget, starts the cooldown and writes the new nonce into the lease. Only then does the
+watcher release the lock, print the notice and exit 2. If any check fails, it writes nothing
+and doesn't wake. When the failed check can pass later (the session is busy, the cooldown is
+running), the watcher goes back to waiting, within its deadline; otherwise it exits 0.
+The state is written by atomic replace and committed before the exit, so a crash in between
+loses that notice (and, with the nonce left outstanding, the session's later wakes). It
+never adds a wake.
+
+**Idle is best effort.** `UserPromptSubmit` marks the session busy in the lease and `Stop`
+marks it idle, and the final transaction wakes only an idle session. But `/compact` runs no
+`UserPromptSubmit` (Appendix A, Q3c), and a prompt can start between the check and the
+exit. In `-p`, a wake that finished during a turn entered that turn with no
+`UserPromptSubmit` (Q1a, Q5), so the veto didn't run. If that also happens in an
+interactive session, what gets in is the fixed notice, never a message body, and the
+unconsumed nonce stops later wakes in that session. Whether it happens is open (below).
+
+### Open before wake can be implemented
+
+1. **A wake during a busy interactive turn.** Test whether an `asyncRewake` exit 2 that
+   lands during a turn of an interactive session enters that turn without
+   `UserPromptSubmit`, as it did in `-p` (Q1a, Q5). If it does, decide whether that window
+   can be closed or is accepted as described above.
+2. **The veto under contention, tested with Relevo itself:** a busy lock, an unreadable
+   `state.json`, a cancelled or replaced lease, a nonce left outstanding, two watchers
+   reaching the final transaction together, and a person typing the marker. Q8 only
+   covered the plain case.
+3. **A refill the person controls.** Decide whether to add one. A command such as
+   `relevo wake rearm` would have the same gate as `relevo set`: it checks that stdin and
+   stdout are terminals, which a pseudo-terminal helper can fake (README, limit 4), and
+   an agent allowed to run commands can edit `RELEVO_HOME` anyway. In `default` and
+   `plan`, running it would need the person's approval unless an allow rule covers it.
 
 ### What wake does not protect, said plainly
 
@@ -497,7 +612,9 @@ used a stand-in hook), showing:
 - no message body reaches the model on any automatic path in a wake-started session,
   `hook_run` included;
 - the `UserPromptSubmit` block stops a woken turn when the mode has changed (it did with a
-  stand-in hook, Appendix A Q8).
+  stand-in hook, Appendix A Q8);
+- the veto and the final transaction hold in every case of open item 2;
+- an answer to open item 1.
 
 ## 10. Review: 18 points and what changed
 
@@ -508,6 +625,8 @@ The review of the first draft numbered its points by part:
 - E1 and E2, on extension points.
 
 Each one below has the corrected rule or, where the risk stays, the reason it is accepted.
+Rows marked **Partial** still have an item in section 9, "Open before wake can be
+implemented".
 
 # | Point | Rule now, or accepted limitation
 ---|---|---
@@ -523,10 +642,10 @@ A9 | Routing between the folders | `inbox/` only v1, `msg/` only versioned; both
 A10 | The repository's `format` can be rolled back | A local sender floor that only rises, an unknown `format` refused, a rollback ignored with a warning; `min_format 2` is still needed on the receiver (section 5)
 B1 | The notice doesn't limit what the woken Claude does | Residual risk stated plainly; release only with tests showing no body on any automatic path (section 9)
 B2 | Telling who started the turn blocks release | Tested (Appendix A, Q3): on 2.1.235 it can't be told reliably, so in a wake-enabled session every automatic path shows only the notice, and the text waits for `/relevo:inbox` (sections 7 and 9)
-B3 | Refuse bypass, and the mode name alone isn't enough | Arms only in `default` and `plan`, read from each turn's `Stop`; missing or unknown modes are refused; each `UserPromptSubmit` and `Stop` checks the mode again. A change made while idle runs no hook, so the woken turn's `UserPromptSubmit` blocks it when the mode isn't `default`; that block stopped a woken turn in the tests (section 9, Appendix A Q8)
-B4 | Keep "announced" apart from "read" | `announced` written atomically before exit 2; 10-minute cooldown; notices collapse; 3 wakes per session, refilled only by the person (section 9)
-B5 | Bound the work a writer can cause | One gate for every fetch (interval, doorbell minimum, backoff); time bounds that kill each subprocess's process group, `ssh-keygen` included; size-capped reads; 200 new candidates per check; a storage limit enforced while the fetch runs (section 8)
-B6 | Watcher ownership and lifecycle | A lease tied to the session's Claude Code process, renewed by its hooks, separate from `state.lock`. Cancelling is scoped to the owner; verification runs outside the lock; the polling watcher covers idle time up to its deadline; `-p` is detected and refused explicitly (section 9, Appendix A)
+B3 | Refuse bypass, and the mode name alone isn't enough | **Partial.** Arms only in `default` and `plan`, read from each turn's `Stop`; missing or unknown modes are refused; each `UserPromptSubmit` and `Stop` checks the mode again. A change made while idle runs no hook, so the woken turn meets a veto that fails closed: the wake marker with a mode other than `default` or `plan` is blocked without reading any state, and a nonce that can't be confirmed is blocked too (section 9). Open: the veto under contention, tested with Relevo itself (section 9, open item 2)
+B4 | Keep "announced" apart from "read" | **Partial.** Verified, announced and read are separate states (section 6). Announcing, the budget debit and the start of the 10-minute cooldown happen in one transaction with the final checks; notices collapse; 3 wakes per session, never refilled inside a session, because nothing proves who ran `relevo inbox`. Open: whether to add a refill the person controls (section 9, open item 3)
+B5 | Bound the work a writer can cause | One gate for every fetch. It reserves the fetch before releasing the lock and records attempts apart from successes (section 7). A ring that meets a closed gate stays pending, derived from the ring file's mtime, and a per-session waiter retries it until a later fetch succeeds (section 8). Also: time bounds that kill each subprocess's process group, `ssh-keygen` included; size-capped reads; 200 new candidates per check; a storage limit enforced while the fetch runs (section 8)
+B6 | Watcher ownership and lifecycle | **Partial.** A lease tied to the session's Claude Code process, renewed by its hooks, separate from `state.lock`; owner-scoped cancelling; verification outside the lock. A final transaction checks generation, owner, mode, idle, cooldown, budget and any outstanding nonce, and commits the wake before exit 2. `-p` is detected and refused (section 9, Appendix A). Open: what an interactive wake does during a busy turn (section 9, open item 1)
 E1 | Keep the transport open, with a tighter contract | Bounded listing and reads, one snapshot id per check, exact bytes, a trust read that fails explicitly; no remote data picks an adapter; authenticity also depends on the trust and revocation rules (section 11)
 E2 | Separate wake from delivery | Three separate local settings (section 7); levels closed; envelope frozen; local hardening and revocation updates need no new wire format (section 11)
 
@@ -564,7 +683,7 @@ it is not part of the repository.
 
 Q | Question | Observed | Evidence | UNVERIFIED
 ---|---|---|---|---
-1a | Do `async` + `asyncRewake` work in settings hooks and in plugin hooks? | Yes, both. In `-p`, a `SessionStart` hook that exited 2 after 3 s, during a 12-second Bash call, reached Claude in the same turn. The same hook in a plugin loaded with `--plugin-dir` behaved the same. | Settings and plugin runs both show `hook_response … "exit_code": "2", "outcome": "error", "stderr": "Wake test 1 of 3 …"`; the transcript has a queued command with `<task-notification> <summary>Stop hook feedback</summary> … Stop hook blocking error from command "SessionStart:startup": Wake test 1 of 3 …`. Claude's reply mentions the test line. | —
+1a | Do `async` + `asyncRewake` work in settings hooks and in plugin hooks? | Yes, both. In `-p`, a `SessionStart` hook that exited 2 after 3 s, during a 12-second Bash call, reached Claude in the same turn. The same hook in a plugin loaded with `--plugin-dir` behaved the same. | Settings and plugin runs both show `hook_response … "exit_code": "2", "outcome": "error", "stderr": "Wake test 1 of 3 …"`; the transcript has a queued command with `<task-notification> <summary>Stop hook feedback</summary> … Stop hook blocking error from command "SessionStart:startup": Wake test 1 of 3 …`. Claude's reply mentions the test line. | Whether a wake that finishes during a turn also enters that turn in an interactive session
 1b | Largest `timeout`, and what happens when it runs out | `timeout: 86400` was accepted and the hook ran normally. A hook with `timeout: 2` that slept 6 s was killed: exit 143, no stderr, nothing reached Claude. The docs give no maximum (default 600). | `hook_response … "exit_code": "143", "outcome": "error", "stderr": ""`; the hook's line after its sleep never reached the log. | The real upper bound, if there is one
 1c | How long a plain `async` hook (no rewake) lives | In `-p`, it was cancelled when the session ended (3 s in). In an interactive session it ran through 30 idle seconds and **kept running after the session ended** (Ctrl+C twice, then SIGTERM): it was reparented to pid 1 and finished its own 90 seconds. | `-p`: `hook_response … "outcome": "cancelled"`, last tick 1 s before the session ended. Interactive: 36 ticks before closing; the hook process was alive afterwards (`ppid 1`), and ticks continued after the close. | Ending with `/exit` instead of Ctrl+C
 2 | Does an exit 2 wake an idle interactive session? | **Yes.** After one typed prompt and its answer, nobody typed again. The watcher woke the session 6 s after each `Stop`, three times, and the cap stopped it. Each wake was a full turn: Claude answered, and `Stop` ran again. | Hook log: `Stop` (+5.2 s) → wake (+11.3) → `UserPromptSubmit` (+11.3) → `Stop` (+13.2) → wake (+19.2) → … → `cap` after the third. | —
@@ -573,7 +692,7 @@ Q | Question | Observed | Evidence | UNVERIFIED
 3c | Compaction | `/compact` ran `PreCompact` (`trigger: manual`), then `SessionStart` with `source: compact`. Neither carries `permission_mode`, and **no `UserPromptSubmit` fired for `/compact`**. The next typed prompt fired `UserPromptSubmit` as usual. | Hook log: `PreCompact` (+38.6) → `SessionStart {source: compact}` (+54.7) → `UserPromptSubmit` «…five.» (+61.0). | Automatic compaction, and a wake during compaction
 4a | Does the input carry `permission_mode`? Which values? | `UserPromptSubmit` and `Stop` carry it; **`SessionStart` doesn't (the key is missing)**, and neither does `FileChanged` or `PreCompact`. In `-p`, `default`, `acceptEdits`, `plan`, `dontAsk` and `bypassPermissions` arrived as given. `auto` arrived as `auto` on `UserPromptSubmit`, and then as `default` on `Stop` in the same turn: the session switched itself (a `status` event with `permissionMode: "default"`, probably because auto mode isn't available for that model). | Six `-p` runs, one per mode. `SessionStart` keys: `cwd, hook_event_name, session_id, source, transcript_path`. | Why `auto` fell back
 4b | A mode change mid-session | Seen on the next `UserPromptSubmit`/`Stop`: after Shift+Tab, `default` → `acceptEdits` → `plan`. No hook runs on the change itself. In `plan`, Claude wrote a plan and called `ExitPlanMode`. The test driver's next Shift+Tab landed in the plan-approval dialog about 3 s later and approved it, so the session went to `acceptEdits`, and that turn's `Stop` said so. This is not a spontaneous change: it is the driver's key, and it shows that a plan approval changes the mode inside a turn. | Hook log: «six» `acceptEdits`/`acceptEdits`; «seven» `UserPromptSubmit` `plan`, `Stop` `acceptEdits`. Transcript: `ExitPlanMode` at t, «User has approved your plan» at t+3.2 s, within a few tenths of a second of the driver's Shift+Tab. | —
-5 | In `-p`, can an async hook wake anything before the session closes? | It can't start a new turn after the last answer: a plain `async` hook is cancelled at teardown. An `asyncRewake` hook that finishes while a turn is still running is delivered into that turn, as a queued command (Q1a). | `-p` runs: one `UserPromptSubmit` per run (none for the wake), `num_turns: 2`. | —
+5 | In `-p`, can an async hook wake anything before the session closes? | It can't start a new turn after the last answer: a plain `async` hook is cancelled at teardown. An `asyncRewake` hook that finishes while a turn is still running is delivered into that turn, as a queued command (Q1a). | `-p` runs: one `UserPromptSubmit` per run (none for the wake), `num_turns: 2`. | Whether a wake that finishes during a turn also enters that turn in an interactive session
 6 | Can `FileChanged` serve as the doorbell? Can it wake? | **Yes, for a path outside the project**, named in `watchPaths` by a `SessionStart` hook. Creating that file fired `FileChanged` (`event: "add"`) within a second. An `asyncRewake` `FileChanged` hook that exited 2 woke the idle session (the next `UserPromptSubmit` carried the wrapped text). **Repeated rings work.** In a second run the file already existed, and updating its mtime (what `relevo ring` would do) fired `FileChanged` with `event: "change"` each time; each ring woke the session. Three rings 0.2 s apart produced a single `FileChanged`. After `/compact` a ring still fired and woke the session (the `SessionStart` hook with `source: compact` returned `watchPaths` again). A file in the project folder named only through the matcher (`ring.txt`), created after the session started, did not fire within 15 s. `FileChanged` input has no `permission_mode`. | Hook log: `FileChanged {file_path: <home>/ring, event: add}` → `UserPromptSubmit` with `<task-notification>…` in the same second; second run: `FileChanged {event: change}` → woken turn, three times out of three, burst → one event. | Whether the watch survives compaction without `SessionStart` returning `watchPaths` again
 7 | Can a hook tell `-p` from an interactive session? | Through the environment: `CLAUDE_CODE_ENTRYPOINT` was `sdk-cli` in `-p` and `cli` in the interactive session. | Logged by `SessionStart` and `UserPromptSubmit` hooks in both kinds of session. | Whether it stays that way: it isn't documented
 8 | Does `decision: "block"` from `UserPromptSubmit` stop a woken turn? | **Yes.** A `UserPromptSubmit` hook blocked the prompt when it carried the test signal. The woken turn never reached the model: no reply and no `Stop`. The person saw "UserPromptSubmit operation blocked by hook", the reason and the original (wrapped) prompt. | Hook log: wake → `UserPromptSubmit` (blocked) and nothing after it; terminal: `UserPromptSubmit operation blocked by hook: … Original prompt: <task-notification>…`. | —
@@ -589,6 +708,7 @@ The mode changes mid-session, sometimes inside a turn, with no hook for the chan
 A hook past its `timeout` is killed and wakes nothing; a plain `async` hook outlives an interactive session (Q1b, Q1c) | The watcher has its own deadline below `timeout`, and it exits when its parent Claude Code process is gone.
 `asyncRewake` works the same in plugin hooks (Q1a) | It can ship in the plugin's `hooks.json`; no user settings needed.
 In `-p`, nothing wakes after the last answer (Q5) | No watcher in `-p`. It is detected with `CLAUDE_CODE_ENTRYPOINT`, and anything but `cli` doesn't arm (Q7).
+In `-p`, a wake that finishes during a turn enters that turn with no `UserPromptSubmit` (Q1a, Q5) | Wake only a session the lease records as idle, in the final transaction. Whether the same happens in an interactive session is open (section 9, open item 1).
 A `FileChanged` hook on a `watchPaths` path wakes an idle session, ring after ring, and close rings arrive as one (Q6) | The doorbell needs no polling process: `SessionStart` returns `RELEVO_HOME/ring` in `watchPaths` on every source, `compact` included (section 8).
 The wake reaches Claude wrapped as "Stop hook feedback … Stop hook blocking error" (Q1a) | The notice's wording has to make sense inside that wrapper.
 
