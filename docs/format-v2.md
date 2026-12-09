@@ -1,8 +1,8 @@
 # Relevo format v2 and faster delivery
 
-> **A design record.** To implement Relevo, read [protocol.md](protocol.md), which restates
-> everything an implementation needs. This document keeps how format 2 was decided: the
-> options, the reviews and the proposals not built.
+> **A design record.** To implement a reader or a sender of format 2, read
+> [protocol.md](protocol.md). This document keeps how format 2 was decided (the options,
+> the reviews and the proposals not built) and describes the reference client's doorbell.
 
 **Status: reading, sending and the doorbell are implemented; the rest is proposed.**
 Version 0.2.0 reads format 2 (sections 2 to 6), pins the mailbox id, and has the doorbell with

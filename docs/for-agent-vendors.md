@@ -67,14 +67,17 @@ Section 10 of the protocol lists them. In short:
 4. **Identity bound to accounts people already have**, as long as each receiver still
    decides whom it trusts.
 
-**Where to start: item 2**, with the sender's verified name shown next to the message. It
-is the cheapest, it closes the most direct risk (an agent talked into sending), and it is
-enough for a pilot. Item 1 is the change for the long run.
+**Where to start: item 2.** It is the cheapest and closes the most direct risk, an agent
+talked into sending. With a conformant reader (the reference client will do), a pilot needs
+a send confirmation that shows the recipient, the level and the exact text, and that no
+allow rule can pre-approve (protocol, section 8). Item 1 is the change for the long run.
 
 A vendor that implements sections 3 to 6 natively still interoperates with everyone using
-Relevo on another agent, because the wire format is a file and an SSH signature. And
-sections 6 to 8, the receiving profile, don't need the mailbox at all: they apply to text
-from another person that reaches an agent by any channel, A2A and MCP included (protocol,
+Relevo on another agent, because the wire format is a file and an SSH signature; to send,
+section 8 too. And the receiving profile (what reaches the model, what the agent must not
+do, the person's decision on each send) carries over to text from another person that
+reaches an agent by any channel, A2A and MCP included, given equivalent checks of who wrote
+it, for whom, until when and whether it was seen before (protocol, the note at the top and
 section 12).
 
 ## A pilot, concretely
