@@ -118,7 +118,9 @@ alice namespaces="git" ssh-ed25519 AAAAC3Nza... optional comment
   ignored (it can't grant trust); when pinning, a file with an invalid line is refused.
 - The mailbox's copy is read whatever its git mode, if it is a blob of at most 262144 bytes
   (anything else grants no trust): any writer could write the same text as a regular file,
-  so the mode protects nothing here. Invalid UTF-8 makes the line it is in invalid.
+  so the mode protects nothing here. Both lists are decoded as UTF-8 with each invalid
+  byte sequence replaced by U+FFFD, then parsed as text: a replaced character in a comment
+  changes nothing, and one in any other field makes the line invalid.
 
 ### 3.3 `.relevo/revoked_keys`
 
@@ -201,13 +203,14 @@ failing step decides. Each outcome is one of: **accepted**, **expired**, **held*
 5. `to` equals the receiver's principal; `mailbox` equals the receiver's **local pin**;
    `id` equals `<name>`, and the file sits at exactly `msg/<to>/<id>.md`. Otherwise:
    rejected. If the local pin is missing or malformed, no message is delivered at all.
-6. If the version is greater than 2: **newer**. The person is told that a message needs a
-   newer client; nothing from it is shown.
+6. If `now ≥ expires`: **expired**, whatever the version; nothing from it is shown.
+   Otherwise, if the version is greater than 2: **newer**. The person is told that a message
+   needs a newer client; nothing from it is shown.
 7. The rest of version 2 parses strictly. Otherwise: rejected.
 8. `created` is at most 300 seconds after `now`; `expires` is after `created` and at most
-   30 days (2592000 seconds) after it, both bounds included. Otherwise: rejected. If
-   `now ≥ expires`: **expired**, not shown. Times are whole seconds in UTC; a date that does
-   not exist (February 30th, hour 24, second 60) does not match the time format.
+   30 days (2592000 seconds) after it, both bounds included. Otherwise: rejected. (Expiry
+   itself was checked at step 6.) Times are whole seconds in UTC; a date that does not exist
+   (February 30th, hour 24, second 60) does not match the time format.
 9. **accepted**.
 
 **Replay.** The receiver records every decided id. An id is shown at most once. A copy of a
@@ -253,7 +256,11 @@ When the client hands accepted messages to a model, it MUST:
    the person and the model are told how many.
 6. **Leave reading to the person.** A message counts as read only once its text was
    written out where the person can see it. Fetching in the background MUST NOT mark
-   anything as read.
+   anything as read. Where the text reaches the person only through the agent (an MCP tool
+   result), handing it to the host counts as written out; such a host SHOULD show tool
+   results to the person. A message is then lost to the person if the host drops the
+   result: a client that can't accept that keeps a way to show read messages again
+   (`relevo show <id>` in the reference client).
 
 ## 7. What the agent must do (the model and its host)
 
@@ -296,7 +303,12 @@ An agent host (the program around the model) that integrates Relevo:
   `.md` and `.sig` in one change. With git it is one signed commit, pushed; on a rejected
   push it fetches, rebuilds and re-signs, with a growing random wait, at most 5 attempts.
 - **Sender floor.** The client remembers the highest `format` it has seen in the mailbox
-  and never sends an older one. An unknown format stops sending ("update Relevo").
+  among those it can send, and never sends an older one. A format it can't send stops
+  sending ("update Relevo") without raising the floor: if the mailbox later goes back to a
+  format it can send, it sends again, never below the floor.
+- **A lost answer.** If a push may have gone through but its answer was lost, the client
+  checks before retrying whether its files are already in the mailbox, byte for byte, and
+  does not push them again.
 - Commits use the name `relevo-<me>` and the email `<me>@relevo.invalid`: attribution comes
   from the signature, and no personal email lands in the mailbox history.
 - A body over 7000 characters is refused, so what is sent arrives whole.
@@ -316,8 +328,9 @@ There are three conformance classes. A product says which ones it implements.
   vector is a mailbox state, a receiver configuration and the expected outcome for each
   message. A reader passes when it produces the same outcome (and, for rejections, the same
   reason code) for every vector. See `conformance/README.md`.
-- **Sender.** Section 8. Checked by sending to a reference reader and getting `accepted`,
-  and by the sender-floor cases in the vectors.
+- **Sender.** Section 8. Checked by sending to a reference reader and getting `accepted`.
+  The sender floor and the lost-answer rule are covered by the reference client's own tests
+  (`tests/test_v2_send.py`, `tests/test_fanout.py`); there are no sender vectors yet.
 - **Agent.** Section 7. Partly checkable: `conformance/agent-checks.md` lists scenarios (a
   message that asks the agent to run a command, to reply, to read the inbox, to change
   settings, a message that pretends to be the user) and what a conformant agent does. These

@@ -18,11 +18,12 @@ class Client:
     """A minimal MCP client. `answer` decides each elicitation: a dict to reply with, or None
     to send a JSON-RPC error."""
 
-    def __init__(self, env, elicitation=True, answer=None):
+    def __init__(self, env, elicitation=True, answer=None, answer_ends_call=False):
         self.p = subprocess.Popen([sys.executable, SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, env=env)
         self.n = 0
         self.answer = answer
+        self.answer_ends_call = answer_ends_call
         self.elicited = []
         caps = {"elicitation": {}} if elicitation else {}
         r = self.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": caps,
@@ -45,6 +46,12 @@ class Client:
             msg = json.loads(line)
             if msg.get("method") == "elicitation/create":
                 self.elicited.append(msg["params"])
+                if callable(self.answer):
+                    for obj in self.answer(msg, rid):
+                        self.write(obj)
+                    if self.answer_ends_call:
+                        return None
+                    continue
                 if self.answer is None:
                     self.write({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -1, "message": "no"}})
                 else:
@@ -139,7 +146,9 @@ class McpServerTest(World2):
 
     def test_mcp_07_status_shows_no_message_text(self):
         a = self.client("alice", answer={"action": "accept", "content": {"send": True}})
-        a.tool("relevo_send", to="bob", level="notify", body="secret-ish text 7f3a\n")
+        out, err = a.tool("relevo_send", to="bob", level="notify", body="secret-ish text 7f3a\n")
+        self.assertFalse(err, out)
+        self.assertEqual(len(self.msg_files("bob")), 1)
         out, err = self.client("bob").tool("relevo_status")
         self.assertFalse(err, out)
         self.assertNotIn("secret-ish", out)
@@ -187,6 +196,70 @@ class McpServerTest(World2):
         self.assertIn("did not confirm", out)
         self.assertEqual(c.call("ping", {})["result"], {})
         self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_14_stale_or_malformed_answers_do_not_send(self):
+        accept = {"action": "accept", "content": {"send": True}}
+        cases = [
+            lambda m, rid: [{"jsonrpc": "2.0", "id": "relevo-1", "result": accept},       # a guessed id
+                            {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}}],
+            lambda m, rid: [{"jsonrpc": "2.0", "id": m["id"], "result": accept,
+                             "error": {"code": 1, "message": "x"}}],                      # result and error
+            lambda m, rid: [{"id": m["id"], "result": accept}],                           # no jsonrpc
+            lambda m, rid: [{"jsonrpc": "2.0", "id": m["id"], "result": [accept]}],       # not an object
+        ]
+        for answer in cases:
+            c = self.client("alice", answer=answer)
+            out, err = c.tool("relevo_send", to="bob", level="notify", body="x\n")
+            self.assertIn("did not confirm", out)
+        self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_15_a_late_answer_to_an_old_dialog_never_approves_a_new_one(self):
+        seen = []
+
+        def answer(m, rid):
+            seen.append(m["id"])
+            if len(seen) == 1:
+                return [{"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}}]
+            # On the second dialog, replay an acceptance for the first one, then decline.
+            return [{"jsonrpc": "2.0", "id": seen[0], "result": {"action": "accept", "content": {"send": True}}},
+                    {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}}]
+        c = self.client("alice", answer=answer)
+        c.tool("relevo_send", to="bob", level="notify", body="one\n")
+        out, _ = c.tool("relevo_send", to="bob", level="notify", body="two\n")
+        self.assertIn("did not confirm", out)
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_16_silent_host_times_out_and_a_late_accept_sends_nothing(self):
+        env = dict(self.env("alice"), RELEVO_MCP_CONFIRM_SECONDS="2")
+        c = Client(env, answer=lambda m, rid: [])
+        self.addCleanup(c.close)
+        late = []
+        c.answer = lambda m, rid: late.append(m["id"]) or []
+        out, err = c.tool("relevo_send", to="bob", level="notify", body="x\n")
+        self.assertIn("did not confirm", out)
+        c.write({"jsonrpc": "2.0", "id": late[0], "result": {"action": "accept", "content": {"send": True}}})
+        self.assertEqual(c.call("ping", {})["result"], {})
+        self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_17_cancelled_call_sends_nothing(self):
+        c = self.client("alice", answer=lambda m, rid: [
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid}},
+            {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "accept", "content": {"send": True}}}],
+            answer_ends_call=True)
+        self.assertIsNone(c.call("tools/call", {"name": "relevo_send",
+                                                "arguments": {"to": "bob", "level": "notify", "body": "x\n"}}))
+        self.assertEqual(c.call("ping", {})["result"], {})
+        self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_18_credentials_in_the_remote_never_reach_the_model(self):
+        cfg_path = self.tmp / "bob" / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["remote"] = "https://bob:s3cr3t-token@git.example.invalid/team/mailbox.git"
+        cfg_path.write_text(json.dumps(cfg))
+        out, _ = self.client("bob").tool("relevo_status")
+        self.assertNotIn("s3cr3t-token", out)
+        self.assertIn("***@git.example.invalid", out)
 
     def test_mcp_09_unknown_tool_and_method(self):
         c = self.client("alice")

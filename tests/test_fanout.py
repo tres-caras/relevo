@@ -52,6 +52,36 @@ class FanOut(Runs, World2):
         self.assertEqual(out.count("sent "), 20)
 
 
+class LostAnswer(Runs, World2):
+    """The push reached the mailbox but its answer was lost (git exits non-zero). The retry
+    must see the files already there and not push them again."""
+    MAILBOX_FILE = ("relevo-mailbox: 2\nid: %s\nformat: 2\n" % MAILBOX_ID).encode()
+
+    def test_fan_05_lost_push_answer_is_not_sent_twice(self):
+        import os, shutil
+        real = shutil.which("git")
+        wrap = self.tmp / "wrap"
+        wrap.mkdir()
+        marker = self.tmp / "lost-once"
+        (wrap / "git").write_text(
+            "#!/bin/sh\n"
+            "for a in \"$@\"; do if [ \"$a\" = push ] && [ ! -e '%s' ]; then\n"
+            "  '%s' \"$@\"; touch '%s'; exit 1; fi; done\n"
+            "exec '%s' \"$@\"\n" % (marker, real, marker, real))
+        (wrap / "git").chmod(0o755)
+        before = int(self.git(self.remote, "rev-list", "--count", self.remote_tip()))
+        env = dict(self.env("alice"), PATH="%s:%s" % (wrap, os.environ["PATH"]))
+        import subprocess
+        p = subprocess.run([CLI, "send", "--to", "bob,carol", "--level", "notify"], input=b"once\n",
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(marker.exists())
+        self.assertEqual(int(self.git(self.remote, "rev-list", "--count", self.remote_tip())), before + 1)
+        for who in ("bob", "carol"):
+            rc, out = self.relevo(who, ["inbox"])
+            self.assertEqual(out.count("once"), 1, out)
+
+
 class FanOutFormat1(Runs, World2):
     """A mailbox still in format 1: a v1 receiver accepts only a commit adding one file."""
 

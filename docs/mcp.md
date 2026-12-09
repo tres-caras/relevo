@@ -19,11 +19,31 @@ Tool | What it does | When the agent may call it
 **Sending needs the person, every time.** `relevo_send` asks the host to show the person the
 exact recipients, level and whole text (MCP *elicitation*) and sends only if they accept.
 A text with control, bidi, zero-width or tag characters is refused before the dialog,
-because they can hide or reorder what the person reads. If they
+because they can hide or reorder what the person reads. Only a well-formed answer to that
+exact dialog counts: each dialog has an unguessable id that is never reused, an answer to
+an earlier dialog is dropped, an answer with an error or of the wrong shape is a no, a
+dialog left open for 10 minutes is a no (`RELEVO_MCP_CONFIRM_SECONDS` changes that), and if
+the host cancels the tool call while the dialog is open, nothing is sent even if an
+acceptance arrives afterwards.
+
+A host that answers the dialog itself, without the person, is outside what the server can
+check: the server trusts the host to put the question to a person. So does the protocol
+(section 8): consent is the host's job, and the server only refuses to send without it. If they
 decline or cancel, or the host can't show that dialog (a non-interactive run, or a host
 without elicitation), nothing is sent, and the agent is told why. This was checked with
 Codex 0.174 and 0.175: `codex exec` sends nothing; the interactive Codex shows the dialog,
 and the message leaves only after the person chooses "True".
+
+**Reading through MCP.** `relevo_inbox` marks messages as read once it hands them to the
+host. If the host drops the tool result before the person sees it, those messages are not
+shown again by `relevo_inbox`; `relevo show <id>` in a terminal prints one again (the ids
+are in `relevo log`).
+
+**What reaches the model.** Only the client's own fixed messages and verified, framed
+message text. Git and network errors are never passed through (`RELEVO_DEBUG` is dropped
+from the client's environment), and a `user:password@` in the mailbox's URL is masked in
+`relevo_status`. A client that runs too long is stopped with its git and ssh children,
+and the agent is told the send may or may not have gone through.
 
 What MCP can't do: tell the agent that a message arrived. Claude Code's plugin delivers new
 messages when a session starts and on each prompt; through MCP the person asks ("did

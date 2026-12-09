@@ -1,7 +1,7 @@
 {
- "name": "halt-invalid-revocation-line",
- "section": "3.3",
- "description": "An invalid line in the mailbox's revoked_keys stops all delivery, good messages included.",
+ "name": "accept-invalid-utf8-in-signer-comment",
+ "section": "3.2",
+ "description": "A byte that is not UTF-8 in the comment of alice's line changes nothing: she is trusted.",
  "receiver": {
   "me": "bob",
   "now": "2026-12-09T12:00:00Z",
@@ -19,12 +19,7 @@
    {
     "path": ".relevo/allowed_signers",
     "mode": "100644",
-    "base64": "YWxpY2UgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJSGpkNUFPSzBpUTU2RDl1YjNJTzI5b2RnWVNVU0RWL1R5cjhSWUdreHN2Swpib2IgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJS1NudXBHbnY4R3NaRG54ZjNiQ1FUbS9oZTJWb3J2T0djamh2MHFXU01heQpjYXJvbCBuYW1lc3BhY2VzPSJnaXQiIHNzaC1lZDI1NTE5IEFBQUFDM056YUMxbFpESTFOVEU1QUFBQUlHSmhRa3ltSzFQdUtvQVkxTCtKdjdpZzJnUytEajNnbDlqMEZiMEFERzR4Cg=="
-   },
-   {
-    "path": ".relevo/revoked_keys",
-    "mode": "100644",
-    "base64": "c3NoLWVkMjU1MTkgbm90LWJhc2U2NCEhCg=="
+    "base64": "YWxpY2UgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJSGpkNUFPSzBpUTU2RDl1YjNJTzI5b2RnWVNVU0RWL1R5cjhSWUdreHN2SyBjb21tZW50Lf8KYm9iIG5hbWVzcGFjZXM9ImdpdCIgc3NoLWVkMjU1MTkgQUFBQUMzTnphQzFsWkRJMU5URTVBQUFBSUtTbnVwR252OEdzWkRueGYzYkNRVG0vaGUyVm9ydk9HY2podjBxV1NNYXkKY2Fyb2wgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJR0poUWt5bUsxUHVLb0FZMUwrSnY3aWcyZ1MrRGozZ2w5ajBGYjBBREc0eAo="
    },
    {
     "path": "msg/bob/20261209T110000Z-a1b2c3d400000031.md",
@@ -39,7 +34,12 @@
   ]
  },
  "expect": {
-  "halt": true,
-  "messages": {}
+  "halt": false,
+  "messages": {
+   "20261209T110000Z-a1b2c3d400000031.md": {
+    "outcome": "accepted",
+    "reason": null
+   }
+  }
  }
 }

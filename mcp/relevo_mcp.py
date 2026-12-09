@@ -19,6 +19,9 @@ Environment:
 import json
 import os
 import re
+import secrets
+import select
+import signal
 import subprocess
 import sys
 import time
@@ -34,6 +37,7 @@ MAX_RECIPIENTS = 20
 # What the receiver's cleaning removes (docs/protocol.md, section 6.4), CR included.
 HIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e"
                     "\u2060\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+CONFIRM_SECONDS = float(os.environ.get("RELEVO_MCP_CONFIRM_SECONDS") or 600)   # how long a dialog may stay open
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 INBOX_DESCRIPTION = (
@@ -73,30 +77,57 @@ TOOLS = [
 ]
 
 
+CANCELLED = object()   # the tool call was cancelled by the client: send no response
+
+
 class Peer:
     """Newline-delimited JSON-RPC over stdin/stdout (the MCP stdio transport)."""
 
     def __init__(self):
-        self.next_id = 1
         self.client_caps = {}
-        self.queue = []   # messages read while waiting for a response
+        self.queue = []      # client requests and notifications read while waiting for an answer
+        self.buf = b""
+        self.eof = False
+        self.fd = sys.stdin.fileno()
 
     def send(self, obj):
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
-    def read(self):
-        if self.queue:
+    def _line(self, deadline):
+        """One line from stdin, or None at end of input or when `deadline` passes."""
+        while b"\n" not in self.buf:
+            if self.eof:
+                return None
+            wait = None if deadline is None else deadline - time.monotonic()
+            if wait is not None and wait <= 0:
+                return None
+            r, _, _ = select.select([self.fd], [], [], wait)
+            if not r:
+                return None
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                self.eof = True
+                if self.buf:
+                    self.buf += b"\n"
+                continue
+            self.buf += chunk
+        line, _, self.buf = self.buf.partition(b"\n")
+        return line
+
+    def read(self, deadline=None):
+        """The next JSON object from the client (None at end of input or at `deadline`)."""
+        if self.queue and deadline is None:
             return self.queue.pop(0)
         while True:
-            line = sys.stdin.readline()
-            if not line:
+            line = self._line(deadline)
+            if line is None:
                 return None
             line = line.strip()
             if not line:
                 continue
             try:
-                msg = json.loads(line)
+                msg = json.loads(line.decode("utf-8"))
             except ValueError:
                 self.send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
                 continue
@@ -104,44 +135,69 @@ class Peer:
                 return msg
             # Batches and bare values are not MCP messages (2025-06-18): ignored.
 
-    def request(self, method, params, timeout=600):
-        """A request from the server to the client (elicitation); waits for its answer."""
-        rid = "relevo-%d" % self.next_id
-        self.next_id += 1
+    def request(self, method, params, origin, timeout):
+        """A request from the server to the client (elicitation). Returns the `result` object
+        of a well-formed answer to exactly this request, or None: on an error answer, at the
+        deadline, at end of input, or when the client cancels `origin` (the tool call this
+        request belongs to), in which case it returns CANCELLED."""
+        rid = "relevo-" + secrets.token_hex(16)   # not guessable, never reused
         self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        end = time.monotonic() + timeout
-        held = []
-        try:
-            while time.monotonic() < end:
-                msg = self.read()
-                if msg is None:
-                    return None
-                if msg.get("id") == rid and "method" not in msg:
-                    return msg
-                if msg.get("method") == "ping" and "id" in msg:
-                    self.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+        deadline = time.monotonic() + timeout
+        while True:
+            msg = self.read(deadline)
+            if msg is None or time.monotonic() > deadline:
+                return None
+            if "method" not in msg:
+                # A response. Only a well-formed one to this request counts; any other is
+                # dropped, so it can't be taken later as the answer to another request.
+                if msg.get("id") != rid:
                     continue
-                held.append(msg)   # anything else waits until this answer is in
-            return None
-        finally:
-            self.queue = held + self.queue
+                if msg.get("jsonrpc") != "2.0" or "error" in msg or not isinstance(msg.get("result"), dict):
+                    return None
+                return msg["result"]
+            if msg.get("method") == "notifications/cancelled":
+                params_ = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                if params_.get("requestId") == origin:
+                    return CANCELLED
+                continue
+            if msg.get("method") == "ping" and "id" in msg:
+                self.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+                continue
+            self.queue.append(msg)   # other client requests wait until this one is settled
 
 
 def run_relevo(args, stdin=b"", timeout=90):
-    """Run the reference client. Its own output is already safe to show: it prints fixed
-    messages for git and network errors, never text from the server."""
+    """Run the reference client. Its output is safe to show the model: it prints fixed
+    messages for git and network errors, never text from the server, as long as
+    RELEVO_DEBUG is off, so it is never passed through."""
+    env = dict((k, v) for k, v in os.environ.items() if k != "RELEVO_DEBUG")
     try:
-        p = subprocess.run([sys.executable, RELEVO] + args, input=stdin, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=timeout, env=os.environ.copy())
-    except subprocess.TimeoutExpired:
-        return 1, "Relevo did not finish in time; nothing more is known."
+        p = subprocess.Popen([sys.executable, RELEVO] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=env, start_new_session=True)
     except OSError:
         return 1, "Relevo could not be started (is RELEVO_BIN right?)."
-    out = p.stdout.decode("utf-8", "replace")
+    try:
+        out, err = p.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)   # git and ssh children too
+        except OSError:
+            pass
+        p.communicate()
+        return 1, "Relevo did not finish in time. It may or may not have sent; check with relevo_status later."
+    out = out.decode("utf-8", "replace")
     if p.returncode != 0:
-        err = p.stderr.decode("utf-8", "replace").strip().splitlines()
-        out = (out + "\n" + (err[-1] if err else "")).strip()
-    return p.returncode, out.strip()
+        lines = err.decode("utf-8", "replace").strip().splitlines()
+        out = (out + "\n" + (lines[-1] if lines else "")).strip()
+    return p.returncode, redact(out.strip())
+
+
+CREDENTIALS = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@")
+
+
+def redact(t):
+    """user:password@ in a URL (a remote set up with credentials in it) never reaches the model."""
+    return CREDENTIALS.sub(r"\1***@", t)
 
 
 def text(t, error=False):
@@ -158,7 +214,7 @@ def tool_inbox(peer, args):
     return text(out or "Relevo: no output.", rc != 0)
 
 
-def tool_send(peer, args):
+def tool_send(peer, args, call_id=None):
     to, level, body = args.get("to"), args.get("level"), args.get("body")
     names = to.split(",") if isinstance(to, str) else []
     if not names or not all(PRINCIPAL_RE.fullmatch(n) for n in names) or len(set(names)) != len(names) \
@@ -167,8 +223,10 @@ def tool_send(peer, args):
                     "%d different names separated by commas with no spaces." % MAX_RECIPIENTS, True)
     if level not in LEVELS:
         return text("Not sent: `level` must be notify or suggest.", True)
-    if not isinstance(body, str) or len(body) > BODY_CAP:
-        return text("Not sent: the body must be text of at most %d characters." % BODY_CAP, True)
+    if not isinstance(body, str) or len(body) > BODY_CAP or not body.strip():
+        return text("Not sent: the body must be text of 1 to %d characters." % BODY_CAP, True)
+    if not body.endswith("\n"):
+        body += "\n"   # what `relevo send` would add: the dialog shows exactly what is signed
     if "elicitation" not in peer.client_caps:
         return text(
             "Not sent. This agent's host cannot show your user a confirmation dialog (MCP "
@@ -180,7 +238,7 @@ def tool_send(peer, args):
         # characters can hide or reorder text in the dialog.
         return text("Not sent: the text has invisible or control characters (only newlines and tabs "
                     "are allowed). Remove them and try again.", True)
-    answer = peer.request("elicitation/create", {
+    result = peer.request("elicitation/create", {
         "message": ("Relevo: send this message, signed with your key?\n\n"
                     "To: %s\nLevel: %s\n\n%s" % (", ".join(names), level, body)),
         "requestedSchema": {
@@ -189,8 +247,9 @@ def tool_send(peer, args):
                                     "description": "Check to sign and send this exact message."}},
             "required": ["send"],
         },
-    })
-    result = answer.get("result") if isinstance(answer, dict) else None
+    }, origin=call_id, timeout=CONFIRM_SECONDS)
+    if result is CANCELLED:
+        return CANCELLED
     content = result.get("content") if isinstance(result, dict) else None
     if not isinstance(result, dict) or result.get("action") != "accept" or \
             not isinstance(content, dict) or content.get("send") is not True:
@@ -216,7 +275,8 @@ def main():
         try:
             if method == "initialize":
                 params = msg.get("params") or {}
-                peer.client_caps = params.get("capabilities") or {}
+                caps = params.get("capabilities")
+                peer.client_caps = caps if isinstance(caps, dict) else {}
                 asked = params.get("protocolVersion")
                 version = asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
                 result = {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
@@ -237,7 +297,10 @@ def main():
                     peer.send({"jsonrpc": "2.0", "id": mid,
                                "error": {"code": -32602, "message": "unknown tool"}})
                     continue
-                result = handler(peer, params.get("arguments") or {})
+                args_ = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                result = tool_send(peer, args_, mid) if handler is tool_send else handler(peer, args_)
+                if result is CANCELLED:
+                    continue   # the client cancelled this call: no response (MCP, cancellation)
             else:
                 peer.send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
                 continue

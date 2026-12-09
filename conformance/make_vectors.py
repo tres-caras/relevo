@@ -393,6 +393,24 @@ def build():
            base_mailbox() + [f(".relevo/revoked_keys", "", mode="100755")] + pair(mid, d, sign(d, "alice")),
            {}, halt=True)
 
+    mid, d = message()
+    raw = signers("alice", "bob", "carol").replace(" ssh-ed25519 ", " ssh-ed25519 ", 1)
+    lines = raw.split("\n")
+    lines[0] = lines[0] + " comment-\udcff"
+    allowed_bytes = "\n".join(lines).encode("utf-8", "surrogateescape")
+    files = [x for x in base_mailbox() if x["path"] != ".relevo/allowed_signers"]
+    files.append(f(".relevo/allowed_signers", allowed_bytes))
+    vector("accept-invalid-utf8-in-signer-comment", "3.2",
+           "A byte that is not UTF-8 in the comment of alice's line changes nothing: she is trusted.",
+           files + pair(mid, d, sign(d, "alice")), {mid + ".md": ok()})
+
+    c = NOW - timedelta(days=10)
+    mid, d = message(version=3, created=c, expires=c + timedelta(days=7),
+                     rest="created: %s\nlevel: notify\n---\n" % stamp(c))
+    vector("expired-newer-version", "5.6",
+           "A newer-format message that has expired is expired, not newer: no update notice for it.",
+           base_mailbox() + pair(mid, d, sign(d, "alice")), {mid + ".md": out("expired")})
+
     # ---- whole-mailbox stops -----------------------------------------------------------
     mid, d = message()
     vector("halt-invalid-revocation-line", "3.3",

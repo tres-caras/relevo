@@ -28,7 +28,6 @@ def main():
         argv = argv[1:]
     if not argv:
         sys.exit(__doc__)
-    only = None
     failures, total = 0, 0
     for path in sorted(VECTORS.glob("*.json")):
         v = json.loads(path.read_text())
@@ -43,6 +42,14 @@ def main():
             continue
         exp = v["expect"]
         problems = []
+        if p.returncode != 0:
+            problems.append("reader exited with %d" % p.returncode)
+        if not isinstance(got, dict) or not isinstance(got.get("halt"), bool) \
+                or not isinstance(got.get("messages"), dict):
+            problems.append("answer must be an object with a boolean halt and a messages object")
+            got = {"halt": None, "messages": {}}
+        elif got["halt"] and got["messages"]:
+            problems.append("a reader that halts reports no messages")
         if bool(got.get("halt")) != exp["halt"]:
             problems.append("halt: expected %s, got %s" % (exp["halt"], got.get("halt")))
         if not exp["halt"]:
