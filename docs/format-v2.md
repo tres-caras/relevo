@@ -1,11 +1,13 @@
 # Relevo format v2 and faster delivery
 
-**Status: proposed, not implemented.** Nothing in this file is in the plugin. The code
-follows [design.md](design.md) (v0.1), and the limits in the README are the ones that apply
-today. This is a proposal for review. It was corrected after a review by another agent
-(18 points, table in section 10). The feasibility tests for `wake` are in the appendix.
-A later, independent review found the format v2 rules a sound basis to implement. `wake`
-is not ready yet: section 9 lists what has to be settled first.
+**Status: the receiving side and the doorbell are implemented (0.2.0); the rest is
+proposed.** Version 0.2.0 reads format 2 (sections 2 to 6), pins the mailbox id, and has the
+doorbell with wake off (sections 7 and 8). Section 12 says exactly what is in the code and
+where it differs from this text. Still not implemented: sending format 2 and the sender
+floor, the `poll` trigger, and `wake` (section 9 lists what has to be settled first). The
+rules were corrected after a review by another agent (18 points, table in section 10), and
+a later, independent review found the format v2 rules a sound basis to implement. The
+feasibility tests for `wake` are in the appendix.
 
 ## Contents
 
@@ -20,6 +22,7 @@ is not ready yet: section 9 lists what has to be settled first.
 9. Wake
 10. Review: 18 points and what changed
 11. Extension points
+12. What 0.2.0 implements
 
 Appendix A. Feasibility on Claude Code 2.1.235 ·
 Appendix B. Sources
@@ -665,6 +668,91 @@ Level | Closed | A fixed list per format version: `notify`, `suggest`. A level c
 Content, wake, trigger | Closed, local | Section 7. Never carried in a message.
 Envelope | Closed for good under `msg/` | A different envelope needs a new top folder (`msg3/`), not a new version number under `msg/` (section 3).
 Header keys after the envelope, trust, revocation, framing | Closed | Changing any of them is a new format version, except local verification hardening and revocation updates, which need no new wire format.
+
+## 12. What 0.2.0 implements
+
+**In the code** (`plugins/relevo/bin/relevo`), with tests in `tests/test_v2.py` and
+`tests/test_v2_verify.py`:
+
+- **Reading `msg/<me>/`** as in sections 3 and 4: regular files within their limits, the
+  frozen envelope parsed strictly, `ssh-keygen -Y verify -n relevo-msg -I <from>` against
+  `effective_msg_signers` with `-r`, Relevo's own fingerprint and revocation check, `to`,
+  the pinned `mailbox` and the exact path, then the v1 time rules. A good signature by a key
+  that is not an effective signer is held by that key's fingerprint. `relevo: <n>` with n > 2
+  and a good envelope is recorded `newer`, with the fixed notice. v2 records live under
+  `m2:<id>`, apart from v1 ones; an id read in one folder is never shown from the other.
+- **One budget** of 5 messages per hook run across `inbox/` and `msg/`, oldest first by id.
+- **The mailbox id** (section 2): `relevo init --mailbox-id`, or `init` and `relevo trust`
+  asking the person to type the id before showing it; `relevo reset-mailbox-id`; a different
+  id in the repository is a warning in `status` and `trust`, never accepted on its own.
+  Without a valid local pin, `msg/` is not checked and the person is told; v1 is unaffected.
+- **`relevo set min_format 2`**, which only goes up. From then on `inbox/` files are rejected.
+- **Decisions follow their inputs** (section 6): rejected, expired and `newer` records keep a
+  digest of the path, both files, the pin, the trust inputs and the plugin version, and are
+  reused only while it matches. Held records also need the same files. Records of `msg/` files
+  that left the tree are dropped, except read ones, and there is a cap of 10,000.
+- **The doorbell** (section 8) with wake off: `relevo set trigger doorbell`, `relevo ring`,
+  `SessionStart` returning `watchPaths: [RELEVO_HOME/ring]` on every source (also when the
+  lock is busy), and an `async` `FileChanged` hook. There is no `asyncRewake` in
+  `hooks.json`, and `trigger` refuses `poll` and `wake`.
+- **The gate** (section 7): a non-waiting transaction under `state.lock` that reserves the
+  fetch before releasing the lock, a 10-second minimum between ring-triggered fetches, the
+  backoff from 30 seconds to 10 minutes, a stale reservation taken after its deadline, and
+  the outcome recorded in a second transaction. A pending ring is derived from the ring
+  file's mtime, and a tie is not served. One waiter per session, as a lock on a file named
+  after the session id; it stops when served, after 15 minutes, or when its parent or
+  grandparent process is gone.
+
+**Where the code differs from the text, on purpose:**
+
+- **The ring waiter only fetches.** It verifies nothing and records no message. The next
+  prompt sees that the local tip moved and checks it without waiting out `poll_seconds`.
+  The result for the person is the same; verifying in the background only matters for wake.
+- **The person's own hooks keep 0.1.1's fetch rule:** they hold `state.lock` during their
+  fetch, at most once per `poll_seconds`, without backoff. They do respect a live
+  reservation (no second fetch while a ring's is in flight), and a pending ring lets the next
+  prompt fetch at once, within the backoff and the 10-second ring minimum, and counts as a
+  ring attempt. `/relevo:inbox` and `relevo show` wait for a reserved fetch to end before
+  their own. Sending, `relevo trust` and `relevo reset-mailbox-id` fetch as in 0.1.1, outside
+  the gate: they are steps a person starts, and git's own ref locks cover a rare overlap.
+- **`last_success` is the existing field `last_fetch`,** now set to the start of the
+  successful fetch, so state written by 0.1.1 keeps working.
+- **The digests use git's blob ids** for both files, not `sha256` of their bytes. For change
+  detection they are the same; another transport would use its own content ids.
+- **Time bounds:** the gated fetch's `git` calls and every `ssh-keygen` run in their own
+  process group, and a timeout kills the whole group. A gated fetch has one bound for the
+  whole operation (13 seconds), below its reservation's deadline (15). Other `git` calls keep
+  0.1.1's per-call timeout. The 512 MB storage watch during a fetch and the size cap on
+  listings are not implemented.
+- **`FileChanged` has no matcher.** For that event a matcher names literal files in the
+  working directory, so the hook filters `file_path` itself and ignores anything but
+  `RELEVO_HOME/ring`.
+
+**Settings fail closed.** A `config.json` value of the wrong type or out of range
+(`min_format`, `delivery`, `trigger`, `poll_seconds`, `mailbox_id`) stops delivery with a
+notice; absent fields take their defaults, so 0.1.1 configs keep working. A pin that is a
+string but not 32 hex characters stops only format 2.
+
+**Cross review.** Another agent (Codex) reviewed the diff for defects and for cases that
+don't follow these rules, and found eight. All are fixed, each with a test: the same id in
+`inbox/` and `msg/` shown twice in one run; a `newer` record kept after its expiry;
+`/relevo:inbox` fetching over a reserved fetch; a gated fetch whose subprocesses could
+outlive its reservation; a prompt that bypassed the ring minimum; a waiter that kept
+fetching after `trigger prompt`; config values accepted by Python's loose equality
+(`true` as 1); held records outside the 10,000 cap. A second pass confirmed the fixes and
+found one more, also fixed: the cap counted read ids too. It also noted that sending and the
+terminal commands still fetch outside the gate; that is deliberate (above).
+
+**Tested with the real binaries:** a 0.1.1 sender reaches a 0.2.0 receiver; a 0.1.1
+receiver ignores `msg/` and records nothing about it; a `RELEVO_HOME` written by 0.1.1 is
+taken over by 0.2.0 and back with nothing shown twice (`TestWithRelease011`). On Claude Code
+2.1.337, with the plugin loaded by `--plugin-dir` in `-p`, `SessionStart` returned the
+`watchPaths`, a `relevo ring` from another process fired the plugin's `FileChanged` hook,
+its gated fetch started 0.7 seconds after the ring, and the next `UserPromptSubmit`
+delivered the message. That turn was started by a notice from Claude's own background Bash
+task, not by a person: with content `full`, the text reaches such turns too, as in 0.1.1
+(Appendix A, Q3a). It is the turn-origin limit of section 9, not something the doorbell
+adds.
 
 ## Appendix A. Feasibility on Claude Code 2.1.235
 

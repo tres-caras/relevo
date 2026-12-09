@@ -3,7 +3,7 @@
 A mailbox in git that lets the Claude Code sessions of two different people pass messages
 to each other. All checks run on the receiving side.
 
-> **Status: v0.1, experimental.** Small, unaudited, built to learn. Read the limits below
+> **Status: v0.2, experimental.** Small, unaudited, built to learn. Read the limits below
 > before you use it for anything that matters.
 
 ## Why
@@ -184,12 +184,16 @@ In your terminal (`plugins/relevo/bin/relevo`):
 | Command | What it does |
 |---|---|
 | `relevo line --me <name> --signing-key <key.pub>` | Prints your `allowed_signers` line, for the pull request that adds you. |
-| `relevo init --remote <url> --me <name> --signing-key <key.pub>` | Clones the mailbox and pins its key list after you review it. |
+| `relevo init --remote <url> --me <name> --signing-key <key.pub> [--mailbox-id <id>]` | Clones the mailbox and pins its key list after you review it, and its mailbox id, compared with the one your team gave you. |
 | `relevo trust` | Shows key changes in the mailbox and lets you accept them. |
 | `relevo revoke <name>` | Revokes a person's keys for everyone, with a signed commit. |
 | `relevo status` / `relevo log` | Setup and the history of accepted, held, rejected and expired messages. |
 | `relevo show <id>` | Verifies and prints an already delivered message again. |
 | `relevo set delivery notice\|full` | `notice`: the hook only says who wrote; read the text with `/relevo:inbox`. |
+| `relevo set trigger prompt\|doorbell` | `doorbell`: open sessions watch `RELEVO_HOME/ring` and fetch when it changes. |
+| `relevo ring` | Rings the doorbell. It carries nothing: it only brings the next fetch forward. |
+| `relevo set min_format 2` | Refuse format 1 messages from now on (only goes up). |
+| `relevo reset-mailbox-id` | Pins a new mailbox id after your team changed it, once you typed the new one. |
 
 ## Tests
 
@@ -216,7 +220,9 @@ approve beyond a git repository.
 
 ## What's next
 
-A message format bound to one mailbox, and faster delivery (polling, a doorbell, an opt-in wake), proposed and not implemented: [docs/format-v2.md](docs/format-v2.md).
+A message format bound to one mailbox, and faster delivery: [docs/format-v2.md](docs/format-v2.md).
+Version 0.2 reads it (format 2 under `msg/`, the mailbox id, the doorbell); it still sends
+format 1. Polling and an opt-in wake are proposed and not implemented.
 
 ## License
 

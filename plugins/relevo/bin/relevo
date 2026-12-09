@@ -17,6 +17,7 @@ import random
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,20 @@ BODY_CAP = 7000                # characters per message, so one block always fit
                                # `send` refuses longer bodies; a longer one from another sender is cut.
 ALLOWED_PATH = ".relevo/allowed_signers"
 REVOKED_PATH = ".relevo/revoked_keys"
+MAILBOX_PATH = ".relevo/mailbox"
+RELEVO_VERSION = "0.2.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
+
+# Format v2, read side (docs/format-v2.md). Sending stays v1 in this version.
+MSG_NS = "relevo-msg"          # the ssh-keygen namespace of a v2 signature, fixed forever
+MAX_SIG_BYTES = 8192
+MAILBOX_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
+V2_NEW_PER_CHECK = 200         # new msg/ candidates started per check
+SEEN_CAP = 10000               # decision records kept for msg/ files no longer delivered
+TRIGGERS = ("prompt", "doorbell")   # `poll` and `wake` are not implemented
+RING_MIN = 10.0                # seconds between fetches a ring triggers
+BACKOFF_MIN, BACKOFF_MAX = 30.0, 600.0
+FETCH_CUT = 13.0               # hard cut of one gated fetch
+WAITER_SECONDS = 900.0         # a ring waiter gives up after 15 minutes
 
 # Every git call goes through run_git(), which always adds these. core.hooksPath makes sure
 # no hook from the mailbox (or anywhere) runs; fsckObjects rejects malformed objects;
@@ -64,6 +79,7 @@ BATCH = True   # non-interactive: never let ssh prompt (init/trust/revoke turn t
 GIT_DEADLINE = None   # time.monotonic() by which every git call must end (set by hook and inbox)
 TROUBLE_SECONDS = 2.0  # at most this long for a file git failed on before
 EMITTED = False       # the hook's JSON went out: never print a second object after it
+WATCH = None          # SessionStart with the doorbell: the paths Claude Code should watch
 
 # Reading and verifying the mailbox never uses git config from the user or the environment.
 # A project's Claude Code settings can set environment variables for hooks, and git reads
@@ -124,7 +140,10 @@ HELD_REASON = "signed by a key you have not trusted; check `relevo status` / `re
 
 
 def show_key(key):
-    """Mailbox-chosen names must never reach text the model reads: print only valid ids."""
+    """Mailbox-chosen names must never reach text the model reads: print only valid ids.
+    v2 records are kept under "m2:<id>", apart from v1 ones."""
+    if key.startswith("m2:") and ID_RE.fullmatch(key[3:]):
+        return key[3:] + " (v2)"
     return key if ID_RE.fullmatch(key) else "(badly named file)"
 
 
@@ -166,8 +185,30 @@ def atomic_write(path, data, mode=0o600):
         raise
 
 
+def run_in_group(cmd, env, input, timeout, what):
+    """Run in a new process group; on a timeout kill the whole group (ssh and helpers too),
+    so nothing outlives the bound. Used for the gated fetch, whose reservation must not
+    expire while any part of it still runs."""
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                             start_new_session=True,
+                             stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL)
+    except OSError:
+        raise GitError("cannot run git")
+    try:
+        out, err = p.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.communicate()
+        raise GitError("git %s timed out" % what)
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
 def run_git(args, git_dir=None, cfg=(), input=None, timeout=30, env_extra=None,
-            check=True, binary=False, user_config=False):
+            check=True, binary=False, user_config=False, group_kill=False):
     """Run git with the safety flags. Returns stdout (str, or bytes if binary).
     user_config=False (the default, for every read of the mailbox): no git config from the
     user or the environment, and the signature checkers pinned (see GIT_ENV_DROP)."""
@@ -190,16 +231,19 @@ def run_git(args, git_dir=None, cfg=(), input=None, timeout=30, env_extra=None,
         env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
     if env_extra:
         env.update(env_extra)
-    kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
     if GIT_DEADLINE is not None:
         timeout = min(timeout, max(0.1, GIT_DEADLINE - time.monotonic()))
-    try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           timeout=timeout, env=env, **kw)
-    except subprocess.TimeoutExpired:
-        raise GitError("git %s timed out" % args[0])
-    except OSError as e:
-        raise GitError("cannot run git")
+    if group_kill:
+        p = run_in_group(cmd, env, input, timeout, args[0])
+    else:
+        kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
+        try:
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=timeout, env=env, **kw)
+        except subprocess.TimeoutExpired:
+            raise GitError("git %s timed out" % args[0])
+        except OSError:
+            raise GitError("cannot run git")
     if check and p.returncode != 0:
         err = p.stderr.decode("utf-8", "replace").strip().splitlines()
         raise GitError("git %s failed (exit %d)" % (args[0], p.returncode),
@@ -319,6 +363,9 @@ class Cfg:
         self.pinned = self.home / "pinned_allowed_signers"
         self.revoked = self.home / "revoked_keys"
         self.effective = self.home / "effective_allowed_signers"
+        self.effective_msg = self.home / "effective_msg_signers"
+        self.ring = self.home / "ring"
+        self.waiters = self.home / "waiters"
         self.state_path = self.home / "state.json"
         self.lock_path = self.home / "state.lock"
         self.data = None
@@ -335,6 +382,13 @@ class Cfg:
                 assert isinstance(self.data[k], str)
             assert PRINCIPAL_RE.fullmatch(self.data["me"])
             assert BRANCH_RE.fullmatch(self.data["branch"]) and ".." not in self.data["branch"]
+            d = self.data
+            assert type(d.get("min_format", 1)) is int and d.get("min_format", 1) in (1, 2)
+            assert d.get("delivery", "full") in ("full", "notice")
+            assert d.get("trigger", "prompt") in TRIGGERS
+            ps = d.get("poll_seconds", 60)
+            assert type(ps) is int and 0 <= ps <= 86400
+            assert "mailbox_id" not in d or isinstance(d["mailbox_id"], str)
         except Exception:
             raise Fail("%s is unreadable or invalid; run `relevo init` again" % self.path)
         return self
@@ -344,6 +398,21 @@ class Cfg:
 
     def get(self, k, default=None):
         return self.data.get(k, default)
+
+    @property
+    def mailbox_pin(self):
+        """The locally pinned mailbox id, or None when it is missing or malformed: then no v2
+        message is delivered (v1 delivery is not affected)."""
+        v = self.data.get("mailbox_id")
+        return v if isinstance(v, str) and MAILBOX_ID_RE.fullmatch(v) else None
+
+    @property
+    def min_format(self):
+        return self.data.get("min_format", 1)
+
+    @property
+    def trigger(self):
+        return self.data.get("trigger", "prompt")
 
     @property
     def tip_ref(self):
@@ -390,16 +459,16 @@ def refspec(branch):
     return "+refs/heads/%s:refs/remotes/origin/%s" % (branch, branch)
 
 
-def fetch_tip(cfg, timeout=30):
+def fetch_tip(cfg, timeout=30, group_kill=False):
     """Fetch the mailbox branch (forced refspec) and return the tip sha. Raises GitError."""
     run_git(["fetch", "--no-tags", "--quiet", "origin", refspec(cfg["branch"])],
-            git_dir=cfg.mailbox, timeout=timeout, user_config=True)
-    return local_tip(cfg)
+            git_dir=cfg.mailbox, timeout=timeout, user_config=True, group_kill=group_kill)
+    return local_tip(cfg, group_kill)
 
 
-def local_tip(cfg):
+def local_tip(cfg, group_kill=False):
     out = run_git(["rev-parse", "--verify", "--quiet", cfg.tip_ref + "^{commit}"],
-                  git_dir=cfg.mailbox, check=False)
+                  git_dir=cfg.mailbox, check=False, group_kill=group_kill)
     if not out or not out.strip():
         raise GitError("the mailbox has no branch '%s'" % cfg["branch"])
     return out.strip()
@@ -563,6 +632,248 @@ def verify_entry(ctx, rel, mode, blob):
     return h
 
 
+# ------------------------------------------------------------ format v2 (read side)
+
+def parse_mailbox_file(text):
+    """`.relevo/mailbox`: exactly `relevo-mailbox: 2`, `id: <32 hex>`, `format: <n>`. Returns
+    (id, format) or None when the file is malformed."""
+    if text is None:
+        return None
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    if len(lines) != 3 or lines[0] != "relevo-mailbox: 2":
+        return None
+    m1 = re.fullmatch(r"id: ([0-9a-f]{32})", lines[1], re.ASCII)
+    m2 = re.fullmatch(r"format: ([1-9][0-9]{0,3})", lines[2], re.ASCII)
+    if not (m1 and m2):
+        return None
+    return m1.group(1), int(m2.group(1))
+
+
+def msg_signer_line(p, t, b):
+    return '%s namespaces="%s" %s %s' % (p, MSG_NS, t, b)
+
+
+_ENVELOPE = (("mailbox", r"[0-9a-f]{32}"), ("from", PRINCIPAL_RE.pattern), ("to", PRINCIPAL_RE.pattern),
+             ("id", ID_RE.pattern), ("expires", TIME_RE.pattern))
+
+
+def parse_envelope(data):
+    """The frozen envelope (lines 1 to 6), the same in every format from 2 on. Strict: any
+    other order, spacing or value is a rejection. Returns (version, head, lines)."""
+    if len(data) > MAX_FILE_BYTES:
+        raise Reject("file larger than %d bytes" % MAX_FILE_BYTES)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Reject("not valid UTF-8")
+    lines = text.split("\n")
+    m = re.fullmatch(r"relevo: ([1-9][0-9]{0,3})", lines[0], re.ASCII)
+    if not m:
+        raise Reject("first line is not `relevo: <version>`")
+    version = int(m.group(1))
+    if version < 2:
+        raise Reject("format %d is not allowed under msg/" % version)
+    if len(lines) < 7:
+        raise Reject("malformed envelope")
+    head = {}
+    for (k, pat), ln in zip(_ENVELOPE, lines[1:6]):
+        mm = re.fullmatch(r"%s: (%s)" % (k, pat), ln, re.ASCII)
+        if not mm:
+            raise Reject("malformed envelope (%s)" % k)
+        head[k] = mm.group(1)
+    try:
+        head["expires_ts"] = parse_iso(head["expires"])
+    except ValueError:
+        raise Reject("bad expires")
+    return version, head, lines
+
+
+def parse_v2_rest(head, lines):
+    """After the envelope, format 2 has exactly `created`, `level`, `---`, then the body."""
+    m = re.fullmatch(r"created: (%s)" % TIME_RE.pattern, lines[6], re.ASCII)
+    if not m or len(lines) < 9:
+        raise Reject("header must continue with exactly created, level, ---")
+    try:
+        head["created_ts"] = parse_iso(m.group(1))
+    except ValueError:
+        raise Reject("bad created")
+    head["created"] = m.group(1)
+    m = re.fullmatch(r"level: (.*)", lines[7])
+    if not m:
+        raise Reject("header must continue with exactly created, level, ---")
+    if m.group(1) not in LEVELS:
+        raise Reject("level is not allowed (only notify, suggest)")
+    head["level"] = m.group(1)
+    if lines[8] != "---":
+        raise Reject("unknown or misplaced header line")
+    head["body"] = "\n".join(lines[9:])
+    return head
+
+
+def run_keygen(args, data, timeout=5.0):
+    """ssh-keygen with the same time bounds as git; on a timeout its whole process group is
+    killed. Returns (returncode, stdout)."""
+    exe = shutil.which("ssh-keygen")
+    if not exe:
+        raise GitError("ssh-keygen is not on PATH")
+    if GIT_DEADLINE is not None:
+        timeout = min(timeout, max(0.1, GIT_DEADLINE - time.monotonic()))
+    try:
+        p = subprocess.Popen([exe] + list(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True)
+    except OSError:
+        raise GitError("cannot run ssh-keygen")
+    try:
+        out, _ = p.communicate(data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.communicate()
+        raise GitError("ssh-keygen timed out")
+    return p.returncode, out.decode("utf-8", "replace")
+
+
+FP_RE = re.compile(r" key (SHA256:[A-Za-z0-9+/]+)\s*$", re.ASCII)
+
+
+def check_v2_signature(ctx, data, sig, frm):
+    """Steps 3 and 4 of v2 verification. Returns the signing fingerprint, or raises Reject
+    (held when the signature is good but its key is not an effective signer)."""
+    fd, sigf = tempfile.mkstemp(dir=str(ctx.cfg.home), prefix="msg-sig.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(sig)
+        rc, out = run_keygen(["-Y", "verify", "-n", MSG_NS, "-I", frm, "-f", str(ctx.cfg.effective_msg),
+                              "-r", str(ctx.cfg.revoked), "-s", sigf], data)
+        if rc == 0:
+            m = FP_RE.search(out.strip().split("\n")[-1])
+            if not m:
+                raise Reject("signature could not be checked", frm)
+            fp = m.group(1)
+            if fp in ctx.revoked_fps:
+                raise Reject("signing key is revoked", frm)
+            if ctx.eff_fp.get(fp) != frm:   # Relevo's own check, as in v1
+                raise Reject(HELD_REASON, frm, hold=True, fp=fp)
+            return fp
+        # Not a good signature by an effective signer for `frm`. Is it a good one at all?
+        rc, out = run_keygen(["-Y", "check-novalidate", "-n", MSG_NS, "-s", sigf], data)
+        m = FP_RE.search(out.strip().split("\n")[-1]) if rc == 0 and out.strip() else None
+        if not m:
+            raise Reject("bad signature", "unknown")
+        fp = m.group(1)
+        if fp in ctx.revoked_fps:
+            raise Reject("signing key is revoked", frm)
+        owner = ctx.eff_fp.get(fp)
+        if owner:   # an effective key, but listed for someone else
+            raise Reject("'from' (%s) is not the signer (%s)" % (frm, owner), owner)
+        raise Reject(HELD_REASON, frm, hold=True, fp=fp)
+    finally:
+        try:
+            os.unlink(sigf)
+        except OSError:
+            pass
+
+
+def verify_v2(ctx, cand):
+    """Verify one msg/<me>/<id>.md and its .sig (format-v2.md, section 3). Returns the
+    accepted message dict, a dict with "newer", or raises Reject."""
+    mb = ctx.mb
+    stem = cand["stem"]
+    md, sig_ent = cand["md"], cand["sig"]
+    # 1. regular files within their size limits
+    if not ID_RE.fullmatch(stem):
+        raise Reject("bad file name")
+    if md[0] != "100644" or md[1] != "blob":
+        raise Reject("not a regular file (mode %s)" % md[0])
+    if sig_ent is None:
+        raise Reject("no signature file")
+    if sig_ent[0] != "100644" or sig_ent[1] != "blob":
+        raise Reject("signature is not a regular file (mode %s)" % sig_ent[0])
+    if md[3] > MAX_FILE_BYTES:
+        raise Reject("file larger than %d bytes" % MAX_FILE_BYTES)
+    if sig_ent[3] > MAX_SIG_BYTES:
+        raise Reject("signature larger than %d bytes" % MAX_SIG_BYTES)
+    data = run_git(["cat-file", "blob", md[2]], git_dir=mb, binary=True)
+    sig = run_git(["cat-file", "blob", sig_ent[2]], git_dir=mb, binary=True)
+    if data is None or sig is None:
+        raise GitError("git cat-file failed")
+    if len(data) > MAX_FILE_BYTES or len(sig) > MAX_SIG_BYTES:
+        raise Reject("file larger than its limit")
+    # 2. the envelope, strictly; `from` matches the principal regex before any use
+    version, head, lines = parse_envelope(data)
+    frm = head["from"]
+    # 3, 4. the signature, against the effective signers for that principal and the revocations
+    fp = check_v2_signature(ctx, data, sig, frm)
+    # 5. bound to this receiver, this mailbox and this exact path
+    if head["to"] != ctx.me:
+        raise Reject("'to' is %s, not you" % head["to"], frm)
+    if head["mailbox"] != ctx.pin:
+        raise Reject("signed for another mailbox", frm)
+    if head["id"] != stem:
+        raise Reject("id does not match the file name", frm)
+    signer = "%s %s" % (frm, fp)
+    if version > 2:
+        # A newer format with a good envelope: never shown, never rejected for good.
+        return {"newer": version, "id": head["id"], "from": frm, "signer": signer,
+                "expires": head["expires"], "expires_ts": head["expires_ts"],
+                "expired": head["expires_ts"] <= ctx.now}
+    h = parse_v2_rest(head, lines)
+    # 6. dates, as in v1
+    if h["created_ts"] > ctx.now + CLOCK_SKEW:
+        raise Reject("created in the future", frm)
+    if not (h["created_ts"] < h["expires_ts"] <= h["created_ts"] + MAX_TTL):
+        raise Reject("expires must be after created and within 30 days", frm)
+    h["signer"] = signer
+    h["expired"] = h["expires_ts"] <= ctx.now
+    h["format"] = 2
+    return h
+
+
+def verify_v2_bounded(ctx, cand, seconds):
+    global GIT_DEADLINE
+    saved = GIT_DEADLINE
+    if seconds is not None:
+        cap = time.monotonic() + seconds
+        GIT_DEADLINE = cap if saved is None else min(saved, cap)
+    try:
+        return verify_v2(ctx, cand)
+    finally:
+        GIT_DEADLINE = saved
+
+
+def list_v2(mb, tip, me):
+    """msg/<me>/ at the tip: {stem: {"md": entry, "sig": entry}} plus badly named files.
+    An entry is (mode, type, blob, size)."""
+    prefix = "msg/%s/" % me
+    out = run_git(["ls-tree", "-r", "-l", "-z", tip, "--", prefix], git_dir=mb)
+    groups, bad = {}, []
+    for item in out.split("\0"):
+        if not item:
+            continue
+        meta, _, name = item.partition("\t")
+        parts = meta.split()
+        if len(parts) != 4 or not name.startswith(prefix):
+            continue
+        mode, otype, blob, size = parts
+        ent = (mode, otype, blob, int(size) if size.isdigit() else 1 << 30)
+        rel = name[len(prefix):]
+        if "/" not in rel and rel.endswith(".md"):
+            groups.setdefault(rel[:-3], {"md": None, "sig": None})["md"] = ent
+        elif "/" not in rel and rel.endswith(".sig"):
+            groups.setdefault(rel[:-4], {"md": None, "sig": None})["sig"] = ent
+        else:
+            bad.append((rel, ent))
+    return groups, bad
+
+
+def decision_digest(*parts):
+    return hashlib.sha256("\0".join(json.dumps(p, sort_keys=True) for p in parts).encode()).hexdigest()[:24]
+
+
 class Result:
     def __init__(self):
         self.blocked = None
@@ -573,7 +884,9 @@ class Result:
         self.notes = []
         self.unchecked = 0   # pending files not verified in this run (limit or time budget)
         self.unchecked_keys = []
-        self.present = set()  # every id in inbox/<me>/ at this tip
+        self.present = set()  # every key in inbox/<me>/ and msg/<me>/ at this tip
+        self.newer = []       # msg/ keys that need a newer Relevo (never shown)
+        self.nopin = 0        # msg/ files not checked: no mailbox id is pinned here
 
 
 def verify_bounded(ctx, rel, mode, blob, seconds):
@@ -677,6 +990,11 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     ctx.cfg, ctx.mb, ctx.tip, ctx.me, ctx.now = cfg, mb, tip, cfg["me"], now
     ctx.revoked_fps = revoked_fps
     ctx.eff_fp = dict((fingerprint(b), p) for p, t, b in eff)
+    ctx.pin = cfg.mailbox_pin
+    # v2: the same validated entries, written with the namespace of a message signature. The
+    # mailbox's own namespaces option is never copied.
+    msg_text = "".join(msg_signer_line(*e) + "\n" for e in eff)
+    atomic_write(cfg.effective_msg, msg_text)
     prefix = "inbox/%s/" % cfg["me"]
     listing = run_git(["ls-tree", "-r", "-z", tip, "--", prefix], git_dir=mb)
     entries = []
@@ -686,7 +1004,8 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         meta, _, name = item.partition("\t")
         mode, otype, blob = meta.split()
         entries.append((name, mode, otype, blob))
-    candidates = []   # (re-check of a held one, path, mode, type, blob, key)
+    trouble = [k for k in state.get("trouble", [])]
+    candidates = []   # dicts: v, recheck, key, ...
     for name, mode, otype, blob in entries:
         rel = name[len(prefix):]
         base = rel[:-3] if rel.endswith(".md") else rel
@@ -714,8 +1033,74 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
                     continue
             else:
                 continue
-        candidates.append((recheck, name, mode, otype, blob, key))
-    trouble = [k for k in state.get("trouble", []) if k in res.present]
+        candidates.append({"v": 1, "recheck": recheck, "name": name, "mode": mode, "otype": otype,
+                           "blob": blob, "key": key})
+    # ---- msg/<me>/: format v2. Each decision is reused only while what it depended on is
+    # unchanged (format-v2.md, section 6): an invalid file placed first can't block an id.
+    v2 = []
+    groups, bad = list_v2(mb, tip, cfg["me"])
+    for rel, ent in bad:
+        key = "m2:bad:" + re.sub(r"[^A-Za-z0-9._/-]", "?", rel)[:80]
+        res.present.add(key)
+        if only is not None and key != only:
+            continue
+        inputs = decision_digest(rel, ent, ctx.pin, trust, RELEVO_VERSION)
+        rec = state["seen"].get(key)
+        if rec and rec.get("inputs") == inputs:
+            continue
+        record(state, key, "rejected", "unknown", "bad file name", now, inputs=inputs)
+        res.rejected.append((key, "bad file name", "unknown"))
+    nopin = 0
+    for stem in sorted(groups):
+        g = groups[stem]
+        if g["md"] is None:
+            continue   # a signature on its own is nothing
+        key = "m2:" + stem if ID_RE.fullmatch(stem) else "m2:bad:" + re.sub(r"[^A-Za-z0-9._/-]", "?", stem)[:80]
+        res.present.add(key)
+        if only is not None and key != only:
+            continue
+        if key in skip_keys or (keys is not None and key not in keys):
+            continue
+        files = decision_digest(stem, g["md"], g["sig"], ctx.pin)
+        inputs = decision_digest(files, trust, RELEVO_VERSION)
+        rec = state["seen"].get(key)
+        recheck = False
+        if rec and rec["status"] == "accepted" and rec.get("read"):
+            continue   # read: never shown again, whatever the bytes are now
+        if ctx.pin is None:
+            nopin += 1
+            continue
+        if only is None and rec:
+            st_ = rec["status"]
+            if st_ == "held":
+                fp = rec.get("fp")
+                if rec.get("files") == files and fp and fp not in revoked_fps and \
+                        ctx.eff_fp.get(fp, "") == rec.get("fp_as", ""):
+                    res.held.append((key, rec.get("reason", HELD_REASON), rec.get("sender", "unknown")))
+                    continue
+                recheck = True
+            elif st_ == "accepted":
+                if skip_announced and rec.get("announced") and rec.get("files") == files:
+                    continue
+            elif rec.get("inputs") == inputs and not (st_ == "newer" and rec.get("expires_ts", 0) <= now):
+                if st_ == "newer":
+                    res.newer.append(key)
+                continue
+        elif rec is None and only is None:
+            if len([c for c in v2 if not c["recheck"]]) >= V2_NEW_PER_CHECK:
+                res.unchecked += 1
+                res.unchecked_keys.append(key)
+                continue
+        v2.append({"v": 2, "recheck": recheck, "stem": stem, "md": g["md"], "sig": g["sig"], "key": key,
+                   "files": files, "inputs": inputs})
+    res.nopin = nopin
+    # Records of msg/ files no longer in the tree go (except read ones: they keep an id from
+    # being shown twice); past SEEN_CAP, the oldest decisions go first.
+    if only is None and keys is None:
+        for k in [k for k, r in state["seen"].items()
+                  if k.startswith("m2:") and k not in res.present and not r.get("read")]:
+            del state["seen"][k]
+    trouble = [k for k in trouble if k in res.present]
     if only is None and len(candidates) > 1:
         # Display order. Best effort and bounded: on any failure, file-name order.
         order = {}
@@ -730,9 +1115,23 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         # New files first, held ones being re-checked last: any writer can change the trust
         # inputs, and a pile of held files must not use up the budget ahead of real messages.
         # Files git failed on last time go after the others, so one can't hold them up.
-        candidates.sort(key=lambda c: (c[0], c[5] in trouble, order.get(c[1], len(order)), c[1]))
-    for recheck, name, mode, otype, blob, key in candidates:
-        rel = name[len(prefix):]
+        candidates.sort(key=lambda c: (c["recheck"], c["key"] in trouble,
+                                       order.get(c["name"], len(order)), c["name"]))
+    if v2:
+        v2.sort(key=lambda c: (c["recheck"], c["key"] in trouble, c["stem"]))
+        if candidates:
+            # One budget for both folders, oldest first: ids start with their creation time.
+            for i, c in enumerate(candidates):
+                c["n"] = i
+            for i, c in enumerate(v2):
+                c["n"] = i
+            candidates = sorted(candidates + v2, key=lambda c: (
+                c["recheck"], c["key"] in trouble, c["key"][3:19] if c["v"] == 2 else c["key"][:16], c["v"], c["n"]))
+        else:
+            candidates = v2
+    accepted_ids = set()
+    for c in candidates:
+        key, recheck = c["key"], c["recheck"]
         if (limit is not None and len(res.accepted) >= limit) or \
                 (deadline is not None and time.monotonic() >= deadline):
             if recheck:   # not re-checked this time: it stays held
@@ -743,9 +1142,19 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
                 res.unchecked_keys.append(key)
             continue
         try:
-            if otype != "blob":
-                raise Reject("not a regular file (%s)" % otype)
-            msg = verify_bounded(ctx, rel, mode, blob, TROUBLE_SECONDS if key in trouble else None)
+            seconds = TROUBLE_SECONDS if key in trouble else None
+            if c["v"] == 1:
+                if c["otype"] != "blob":
+                    raise Reject("not a regular file (%s)" % c["otype"])
+                if cfg.min_format >= 2:
+                    raise Reject("format 1 is refused here (min_format 2)")
+                msg = verify_bounded(ctx, c["name"][len(prefix):], c["mode"], c["blob"], seconds)
+                if state["seen"].get("m2:" + msg["id"], {}).get("read"):
+                    raise Reject("id already delivered", msg["from"])
+            else:
+                msg = verify_v2_bounded(ctx, c, seconds)
+                if state["seen"].get(msg["id"], {}).get("read"):
+                    raise Reject("id already delivered", msg["from"])
         except GitError:
             # git failed, or ran out of time, on this file: not verified, so not recorded.
             # It is tried again next time, after the others.
@@ -761,22 +1170,45 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         except Reject as r:
             if key in trouble:
                 trouble.remove(key)
+            extra = {"inputs": c["inputs"], "files": c["files"]} if c["v"] == 2 else {}
             if r.hold:
                 record(state, key, "held", r.sender, r.reason, now, trust=trust,
-                       fp=r.fp, fp_as=ctx.eff_fp.get(r.fp, ""))
+                       fp=r.fp, fp_as=ctx.eff_fp.get(r.fp, ""), **extra)
                 res.held.append((key, r.reason, r.sender))
             else:
-                record(state, key, "rejected", r.sender, r.reason, now)
+                record(state, key, "rejected", r.sender, r.reason, now, **extra)
                 res.rejected.append((key, r.reason, r.sender))
             continue
         if key in trouble:
             trouble.remove(key)
+        extra = {"inputs": c["inputs"], "files": c["files"]} if c["v"] == 2 else {}
         if msg["expired"]:
-            record(state, key, "expired", msg["signer"], "expired %s" % msg["expires"], now)
+            record(state, key, "expired", msg["signer"], "expired %s" % msg["expires"], now, **extra)
             res.expired.append((key, msg["from"]))
             continue
+        if "newer" in msg:
+            record(state, key, "newer", msg["signer"], "format %d needs a newer Relevo" % msg["newer"], now,
+                   expires_ts=msg["expires_ts"], **extra)
+            res.newer.append(key)
+            continue
+        if msg["id"] in accepted_ids:
+            # The same id in inbox/ and msg/: one is shown; the other waits and, once that
+            # one is read, is rejected as already delivered.
+            continue
+        accepted_ids.add(msg["id"])
+        msg["key"] = key
+        if c["v"] == 2:
+            msg["files"] = c["files"]
         res.accepted.append(msg)
     state["trouble"] = trouble
+    # Past SEEN_CAP, the oldest msg/ decisions go first, held ones included: losing one only
+    # costs a check again later. Read ids stay: they keep a message from being shown twice.
+    # The cap counts only those decisions, never read ids, so a long history can't make
+    # fresh decisions evaporate and the same files be checked on every run.
+    old = sorted((r.get("at", ""), k) for k, r in state["seen"].items()
+                 if k.startswith("m2:") and r["status"] in ("rejected", "expired", "newer", "held"))
+    for _, k in old[:max(0, len(old) - SEEN_CAP)]:
+        del state["seen"][k]
     return res
 
 
@@ -829,10 +1261,14 @@ def emit(event, context, message):
     out = {}
     if context:
         out["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": context[:10000]}
+    if WATCH and event == "SessionStart":
+        out.setdefault("hookSpecificOutput", {"hookEventName": event})["watchPaths"] = list(WATCH)
     if message:
         out["systemMessage"] = message[:10000]
     if out:
         global EMITTED
+        if EMITTED:
+            return
         print(json.dumps(out))
         sys.stdout.flush()   # raises here, before anything is recorded, if nobody reads it
         EMITTED = True
@@ -853,29 +1289,261 @@ def summarize_senders(msgs):
     return ", ".join(parts)
 
 
+# ----------------------------------------------------------- the fetch gate and the doorbell
+
+def reservation_live(st, now):
+    r = st.get("fetch_reserved")
+    return isinstance(r, dict) and isinstance(r.get("deadline"), (int, float)) and r["deadline"] > now
+
+
+def backoff_until(st):
+    n = st.get("failures", 0)
+    if not isinstance(n, int) or n <= 0:
+        return 0
+    return st.get("last_failure", 0) + min(BACKOFF_MAX, BACKOFF_MIN * 2 ** min(n - 1, 10))
+
+
+def note_fetch(st, start, ok, now):
+    """The outcome of a fetch that started at `start`: a success serves every ring older than
+    it and resets the backoff; a failure counts toward it."""
+    if ok:
+        st["last_fetch"] = max(st.get("last_fetch", 0), start)
+        st["failures"] = 0
+    else:
+        st["failures"] = int(st.get("failures", 0) or 0) + 1
+        st["last_failure"] = now
+
+
+def gate_reserve(cfg, kind="ring"):
+    """One short transaction under state.lock that does not wait for it (format-v2.md,
+    section 7). Returns (True, start) with the fetch reserved and the attempt recorded, or
+    (False, when to try again)."""
+    lock = Lock(cfg)
+    if not lock.acquire():
+        return False, now_ts() + 0.5
+    try:
+        st = load_state(cfg)
+        now = now_ts()
+        if reservation_live(st, now):
+            return False, st["fetch_reserved"]["deadline"]
+        ready = backoff_until(st)
+        if kind == "ring":
+            ready = max(ready, st.get("last_ring_attempt", 0) + RING_MIN)
+        if ready > now:
+            return False, ready
+        st["fetch_reserved"] = {"pid": os.getpid(), "start": now, "deadline": now + FETCH_CUT + 2}
+        st["last_attempt"] = now
+        if kind == "ring":
+            st["last_ring_attempt"] = now
+        save_state(cfg, st)
+        return True, now
+    finally:
+        lock.release()
+
+
+def gate_finish(cfg, start, ok, wait=15.0):
+    """Second short transaction: clear our reservation and record the outcome. If the lock
+    stays busy, the reservation goes stale at its deadline and the outcome is lost, which
+    costs at most one extra fetch."""
+    lock = Lock(cfg)
+    end = time.monotonic() + wait
+    while not lock.acquire():
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.2)
+    try:
+        st = load_state(cfg)
+        r = st.get("fetch_reserved")
+        if isinstance(r, dict) and r.get("pid") == os.getpid() and r.get("start") == start:
+            del st["fetch_reserved"]
+        note_fetch(st, start, ok, now_ts())
+        save_state(cfg, st)
+        return True
+    finally:
+        lock.release()
+
+
+def ring_mtime(cfg):
+    try:
+        return os.stat(str(cfg.ring)).st_mtime
+    except OSError:
+        return None
+
+
+def ring_pending(cfg, st=None):
+    """A ring is pending while the ring file is not older than the start of the last
+    successful fetch. Derived, never stored: a busy lock can't drop a ring."""
+    m = ring_mtime(cfg)
+    if m is None:
+        return False
+    if st is None:
+        st = load_state(cfg)
+    return m >= st.get("last_fetch", 0)
+
+
+def gated_fetch(cfg, kind="ring"):
+    """Fetch through the gate. Returns True (fetched), False (failed) or a time to retry."""
+    ok, t = gate_reserve(cfg, kind)
+    if not ok:
+        return t
+    global GIT_DEADLINE
+    good = False
+    saved = GIT_DEADLINE
+    # One bound for the whole fetch, ending before the reservation does (FETCH_CUT + 2).
+    GIT_DEADLINE = time.monotonic() + FETCH_CUT
+    try:
+        fetch_tip(cfg, timeout=FETCH_CUT, group_kill=True)
+        good = True
+    except Fail:
+        pass
+    finally:
+        GIT_DEADLINE = saved
+        gate_finish(cfg, t, good)
+    return good
+
+
+def lock_after_reservation(cfg):
+    """state.lock for a command that fetches on its own (/relevo:inbox, show): busy as in 0.1.1
+    when another Relevo process holds the lock; while a ring's reserved fetch is in flight
+    (the lock is free then), wait for it to end, so two fetches never overlap."""
+    end = time.monotonic() + FETCH_CUT + 3
+    while True:
+        lock = Lock(cfg)
+        if not lock.acquire():
+            return None
+        if not reservation_live(load_state(cfg), now_ts()):
+            return lock
+        lock.release()
+        if time.monotonic() >= end:
+            return None
+        time.sleep(0.3)
+
+
+def cmd_ring(args):
+    """Ring the doorbell: update RELEVO_HOME/ring. It carries nothing; a ring only brings the
+    next fetch forward."""
+    h = home()
+    if not h.is_dir():
+        raise Fail("Relevo is not set up here. Run `relevo init` (see the README).")
+    ring = h / "ring"
+    with open(str(ring), "a"):
+        pass
+    os.utime(str(ring), None)
+    return 0
+
+
+def parent_chain():
+    """The hook's parent and grandparent: one of them is the Claude Code process (a hook
+    runs through `sh -c`). A background hook can outlive its session (Appendix A, Q1c), so
+    the waiter stops when either is gone."""
+    chain = [os.getppid()]
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(chain[0])], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=5).stdout.split()
+        if out and out[0].isdigit() and int(out[0]) > 1:
+            chain.append(int(out[0]))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return chain
+
+
+def parent_ok(chain):
+    if os.getppid() != chain[0]:
+        return False
+    for pid in chain:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+    return True
+
+
+def serve_ring(cfg, end, chain):
+    while time.monotonic() < end and parent_ok(chain) and ring_pending(cfg):
+        try:
+            cfg = Cfg().load()   # `relevo set trigger prompt` stops a waiter that is waiting
+        except Fail:
+            return
+        if cfg.trigger != "doorbell":
+            return
+        r = gated_fetch(cfg, "ring")
+        if r is True or r is False:
+            continue   # a failure falls under the backoff, which the gate enforces
+        time.sleep(min(5.0, max(0.2, r - now_ts())))
+
+
+def ring_waiter(cfg, data, seconds=None):
+    """The FileChanged hook for RELEVO_HOME/ring, run in the background. With wake off it only
+    brings the fetch forward: it fetches through the gate until a successful fetch that
+    started after the ring, shows nothing and marks nothing read. The next prompt delivers
+    from that fetch without waiting out poll_seconds. One waiter per session, held as a
+    lock on a file named after the session: a ring that finds it taken exits at once."""
+    if cfg.trigger != "doorbell":
+        return
+    fpath = data.get("file_path")
+    if not isinstance(fpath, str) or os.path.realpath(fpath) != os.path.realpath(str(cfg.ring)):
+        return
+    sid = data.get("session_id")
+    sid = sid if isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", sid) else \
+        hashlib.sha256(repr(sid).encode()).hexdigest()[:32]
+    cfg.waiters.mkdir(mode=0o700, exist_ok=True)
+    path = str(cfg.waiters / (sid + ".lock"))
+    end = time.monotonic() + (WAITER_SECONDS if seconds is None else seconds)
+    chain = parent_chain()
+    for _ in range(4):
+        fh = open(path, "a")
+        try:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return   # the session's waiter is running; it reads the new mtime
+            serve_ring(cfg, end, chain)
+        finally:
+            fh.close()
+        # A ring that arrived just as the lock was released is still served.
+        if time.monotonic() >= end or not parent_ok(chain) or not ring_pending(cfg):
+            return
+
+
 # ------------------------------------------------------------------------- the hook
 
 def cmd_hook(args):
-    global GIT_DEADLINE, EMITTED
+    global GIT_DEADLINE, EMITTED, WATCH
     start = time.monotonic()
     GIT_DEADLINE = start + HOOK_HARD
     EMITTED = False
+    WATCH = None
     event = "SessionStart"
     try:
         try:
             data = json.loads(sys.stdin.read() or "{}")
         except ValueError:
             data = {}
-        if isinstance(data, dict) and data.get("hook_event_name") == "UserPromptSubmit":
-            event = "UserPromptSubmit"
+        if not isinstance(data, dict):
+            data = {}
+        if data.get("hook_event_name") in ("UserPromptSubmit", "FileChanged"):
+            event = data["hook_event_name"]
         cfg = Cfg()
         if not cfg.exists():
             return 0
+        if event == "FileChanged":
+            event = None   # runs in the background and never prints
+            GIT_DEADLINE = None
+            cfg.load()
+            ring_waiter(cfg, data)
+            return 0
         cfg.load()
+        if event == "SessionStart" and cfg.trigger == "doorbell":
+            # Returned on every source, compact included, so the watch survives compaction.
+            WATCH = [str(cfg.ring.absolute())]
         hook_run(cfg, event, start)
+        if not EMITTED and WATCH:
+            emit(event, None, None)
     except Exception as e:   # a hook must never break the session
         try:
-            if not EMITTED:   # Claude Code reads one JSON object; what went out stands
+            if event and not EMITTED:   # Claude Code reads one JSON object; what went out stands
                 emit(event, None, "Relevo: internal error (%s); nothing delivered." % type(e).__name__)
         except Exception:
             pass
@@ -893,7 +1561,24 @@ def hook_run(cfg, event, start=None):
         state = load_state(cfg)
         now = now_ts()
         poll = int(cfg.get("poll_seconds", 60))
-        if event == "UserPromptSubmit" and now - state.get("last_attempt", 0) < poll:
+        doorbell = cfg.trigger == "doorbell"
+        # A ring newer than the last successful fetch is fetched at once (no FileChanged hook
+        # needed); a fetch reserved by a ring waiter in flight is never doubled.
+        rang = doorbell and ring_pending(cfg, state) and backoff_until(state) <= now and \
+            now - state.get("last_ring_attempt", 0) >= RING_MIN
+        busy = reservation_live(state, now)
+        fresh = None
+        if busy or (event == "UserPromptSubmit" and now - state.get("last_attempt", 0) < poll and not rang):
+            if doorbell:   # a ring waiter may have fetched since the last check
+                try:
+                    lt = local_tip(cfg)
+                    if lt != state.get("last_tip"):
+                        fresh = lt
+                except Fail:
+                    pass
+        if fresh:
+            tip = fresh
+        elif busy or (event == "UserPromptSubmit" and now - state.get("last_attempt", 0) < poll and not rang):
             if not state.get("backlog") or state.get("last_fetch", 0) < state.get("last_attempt", 0):
                 # throttled: no fetch; never serve a stale tip after a failed fetch. Only the
                 # reminder of what waits for /relevo:inbox, from what is already known.
@@ -911,13 +1596,16 @@ def hook_run(cfg, event, start=None):
                 return
         else:
             state["last_attempt"] = now
+            if rang:
+                state["last_ring_attempt"] = now
             try:
                 tip = fetch_tip(cfg, timeout=8)
             except Fail as e:
+                note_fetch(state, now, False, now_ts())
                 save_state(cfg, state)
                 emit(event, None, "Relevo: could not check the mailbox (%s); nothing delivered." % e)
                 return
-            state["last_fetch"] = now
+            note_fetch(state, now, True, now)
         notes = history_note(cfg, state, tip)
         notice = cfg.get("delivery", "full") == "notice"
         res = check_mailbox(cfg, state, tip, now, limit=HOOK_MAX_MESSAGES,
@@ -928,7 +1616,8 @@ def hook_run(cfg, event, start=None):
             emit(event, None, "Relevo: %s" % res.blocked)
             return
         pending = [m for m in res.accepted
-                   if not (notice and state["seen"].get(m["id"], {}).get("announced"))]
+                   if not (notice and state["seen"].get(m["key"], {}).get("announced")
+                           and state["seen"][m["key"]].get("files") == m.get("files"))]
         shown, used = [], 0
         for m in pending:
             if shown and (len(shown) >= HOOK_MAX_MESSAGES or used + block_len(m) > HOOK_MAX_CHARS):
@@ -944,13 +1633,13 @@ def hook_run(cfg, event, start=None):
         # (Leftovers for other reasons, a long message or the time budget, arrive on the
         # next prompts as before.)
         overflow = len(res.accepted) >= HOOK_MAX_MESSAGES and res.unchecked > 0
-        shown_ids = set(m["id"] for m in shown)
+        shown_ids = set(m["key"] for m in shown)
         waiting = state.setdefault("waiting_expires", {})
         prev_left = [k for k in prune_for_inbox(state, res.present) if k not in shown_ids]
         if overflow:
             for m in pending[len(shown):]:
-                waiting[m["id"]] = [m["expires_ts"], m["signer"]]
-            state["for_inbox"] = prev_left + [m["id"] for m in pending[len(shown):]] + res.unchecked_keys
+                waiting[m["key"]] = [m["expires_ts"], m["signer"]]
+            state["for_inbox"] = prev_left + [m["key"] for m in pending[len(shown):]] + res.unchecked_keys
         else:
             state["for_inbox"] = prev_left
         # With time to spare, learn when the waiting ones expire: verified here, never shown
@@ -964,7 +1653,7 @@ def hook_run(cfg, event, start=None):
                 res2 = None
             if res2 is not None and not res2.blocked:
                 for m in res2.accepted:
-                    waiting[m["id"]] = [m["expires_ts"], m["signer"]]
+                    waiting[m["key"]] = [m["expires_ts"], m["signer"]]
                 res.rejected += res2.rejected
                 res.held += res2.held
                 prune_for_inbox(state, res.present)
@@ -992,6 +1681,7 @@ def hook_run(cfg, event, start=None):
             parts.append("%d rejected (%s; see `relevo log`)" % (len(res.rejected), res.rejected[0][1]))
         if held_changed and res.held:
             parts.append("%d held (signed by keys you have not trusted; see `relevo status`)" % len(res.held))
+        parts += v2_notes(state, res)
         parts += notes + res.notes
         if shown or parts:
             if overflow:
@@ -1004,7 +1694,8 @@ def hook_run(cfg, event, start=None):
         # Recorded only once the output went out: if printing fails (or the hook is killed
         # before it), the messages are shown again next time instead of being lost.
         for m in shown:
-            record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=not notice)
+            record(state, m["key"], "accepted", m["signer"], "", now, announced=True, read=not notice,
+                   **({"files": m["files"]} if "files" in m else {}))
         if reminded:
             state["reminded_at"] = now
         state["backlog"] = more is not None and not overflow
@@ -1013,6 +1704,21 @@ def hook_run(cfg, event, start=None):
         save_state(cfg, state)
     finally:
         lock.release()
+
+
+def v2_notes(state, res, always=False):
+    """Fixed notices about msg/ files, with nothing from the files themselves. Said when the
+    count changes (or always, for /relevo:inbox)."""
+    out = []
+    n = len(res.newer)
+    if n and (always or n != state.get("newer_count", 0)):
+        out.append("%d message(s) need a newer Relevo: update the plugin" % n)
+    state["newer_count"] = n
+    if res.nopin and (always or res.nopin != state.get("nopin_count", 0)):
+        out.append("%d format 2 message%s not checked: no mailbox id is pinned here (run `relevo trust` "
+                   "in a terminal)" % (res.nopin, "" if res.nopin == 1 else "s"))
+    state["nopin_count"] = res.nopin
+    return out
 
 
 def expire_waiting(state, now):
@@ -1071,8 +1777,8 @@ def cmd_inbox(args):
     printed = False
     try:
         cfg = Cfg().load()
-        lock = Lock(cfg)
-        if not lock.acquire():
+        lock = lock_after_reservation(cfg)
+        if lock is None:
             return say_inbox(args, "Relevo is busy in another session; try again in a moment.")
         try:
             state = load_state(cfg)
@@ -1081,7 +1787,8 @@ def cmd_inbox(args):
                 tip = fetch_tip(cfg, timeout=30)
             except Fail as e:
                 return say_inbox(args, "Relevo could not check the mailbox (%s). Nothing delivered." % e)
-            state["last_attempt"] = state["last_fetch"] = now
+            state["last_attempt"] = now
+            note_fetch(state, now, True, now)
             # The budget counts from here, so a slow fetch does not use it up.
             deadline = time.monotonic() + INBOX_BUDGET
             GIT_DEADLINE = deadline + (INBOX_HARD - INBOX_BUDGET)
@@ -1097,7 +1804,7 @@ def cmd_inbox(args):
                 shown.append(m)
                 used += block_len(m)
             more = more_waiting(len(res.accepted) - len(shown), res.unchecked)
-            notes += res.notes
+            notes += res.notes + v2_notes(state, res, always=True)
             if args.json:
                 fields = ("from", "to", "level", "id", "created", "expires", "signer")
                 msgs = []
@@ -1109,7 +1816,7 @@ def cmd_inbox(args):
                     "messages": msgs,
                     "rejected": [{"id": show_key(k), "reason": r, "sender": s} for k, r, s in res.rejected],
                     "held": len(res.held),
-                    "expired": [k for k, _ in res.expired], "notes": notes,
+                    "expired": [show_key(k) for k, _ in res.expired], "notes": notes,
                     "more": len(res.accepted) - len(shown) + res.unchecked})]
             else:
                 note = more + "; run /relevo:inbox again to read the next ones." if more else None
@@ -1133,7 +1840,8 @@ def cmd_inbox(args):
             printed = True
             # Recorded only once the output went out (see hook_run).
             for m in shown:
-                record(state, m["id"], "accepted", m["signer"], "", now, announced=True, read=True)
+                record(state, m["key"], "accepted", m["signer"], "", now, announced=True, read=True,
+                       **({"files": m["files"]} if "files" in m else {}))
             state["backlog"] = more is not None
             prune_for_inbox(state, res.present)
             state["held_count"] = len(res.held)
@@ -1280,6 +1988,20 @@ def confirm(word, prompt):
         raise Fail("not confirmed; nothing changed")
 
 
+def ask_mailbox_id(remote, repo_id):
+    """The pin is only as good as this comparison: the person types the id they got from
+    their team through another channel, and it must match the repository's."""
+    print("\nThe mailbox %s has a mailbox id. Ask your team for it through another channel "
+          "(the same way you check fingerprints)." % remote)
+    sys.stdout.write("Type the mailbox id your team gave you, to continue: ")
+    sys.stdout.flush()
+    typed = sys.stdin.readline().strip()
+    if typed != repo_id:
+        raise Fail("that is not the id in the mailbox (it says %s); nothing pinned. If you were given "
+                   "a different id, someone may have copied another mailbox's id: ask your team." % repo_id)
+    return repo_id
+
+
 def validate_remote(remote):
     if not remote or remote.startswith("-") or remote.lower().startswith("ext::"):
         raise Fail("that remote URL is not accepted")
@@ -1321,6 +2043,23 @@ def cmd_init(args):
         print("\n%d revoked key(s) listed in the mailbox." % len(remote_rev))
         print("Check these fingerprints with each person through another channel.\n")
         confirm("trust", "Pin these signers as your trust root?")
+        mb_text = read_blob(cfg.mailbox, tip, MAILBOX_PATH)
+        parsed = parse_mailbox_file(mb_text)
+        if args.mailbox_id is not None:
+            if not MAILBOX_ID_RE.fullmatch(args.mailbox_id):
+                raise Fail("--mailbox-id must be 32 lowercase hex characters")
+            if parsed is None:
+                raise Fail("the mailbox has no valid .relevo/mailbox, so --mailbox-id can't be checked; "
+                           "nothing set up")
+            if parsed[0] != args.mailbox_id:
+                raise Fail("the mailbox says id %s, not the %s you were given; nothing set up"
+                           % (parsed[0], args.mailbox_id))
+            cfg.data["mailbox_id"] = parsed[0]
+        elif parsed is not None:
+            cfg.data["mailbox_id"] = ask_mailbox_id(args.remote, parsed[0])
+        elif mb_text is not None:
+            print("warning: the mailbox's .relevo/mailbox is malformed; no mailbox id pinned, so no "
+                  "format 2 message will be delivered.")
     except BaseException:
         shutil.rmtree(str(cfg.mailbox), ignore_errors=True)
         raise
@@ -1361,7 +2100,7 @@ def cmd_trust(args):
     removed = [e for e in pinned if e not in current]
     if not added and not removed:
         print("No changes: the mailbox matches what you pinned.")
-        return 0
+        return trust_mailbox_id(cfg, tip)
     for e in added:
         print("  + " + describe(e))
     for e in removed:
@@ -1373,6 +2112,50 @@ def cmd_trust(args):
     atomic_write(cfg.pinned, "# pinned by relevo trust on %s\n" % iso(now_ts()) +
                  "".join(signer_line(*e) + "\n" for e in current))
     print("Pinned %d signer(s)." % len(current))
+    return trust_mailbox_id(cfg, tip)
+
+
+def trust_mailbox_id(cfg, tip):
+    """Pin the mailbox id of an existing v1 mailbox, once its .relevo/mailbox arrives. A
+    different id from the pinned one is never accepted here (`relevo reset-mailbox-id`)."""
+    parsed = parse_mailbox_file(read_blob(cfg.mailbox, tip, MAILBOX_PATH))
+    pin = cfg.mailbox_pin
+    if parsed is None:
+        if pin:
+            print("warning: the mailbox's .relevo/mailbox is missing or malformed; your pin %s stays." % pin)
+        return 0
+    if pin == parsed[0]:
+        return 0
+    if pin:
+        print("warning: the mailbox now says id %s, but you pinned %s. Not accepted. If your team really "
+              "changed it, run `relevo reset-mailbox-id`." % (parsed[0], pin))
+        return 0
+    data = dict(cfg.data)
+    data["mailbox_id"] = ask_mailbox_id(cfg["remote"], parsed[0])
+    atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
+    print("Pinned mailbox id %s." % parsed[0])
+    return 0
+
+
+def cmd_reset_mailbox_id(args):
+    require_tty("reset-mailbox-id")
+    cfg = Cfg().load()
+    tip = fetch_tip(cfg, timeout=60)
+    parsed = parse_mailbox_file(read_blob(cfg.mailbox, tip, MAILBOX_PATH))
+    if parsed is None:
+        raise Fail("the mailbox has no valid .relevo/mailbox; nothing to pin")
+    old = cfg.mailbox_pin
+    if old == parsed[0]:
+        print("Your pin already matches the mailbox (%s)." % old)
+        return 0
+    print("Pinned id:   %s" % (old or "(none)"))
+    print("Mailbox id:  %s" % parsed[0])
+    print("Only the id changes. Revocations, the messages already seen and min_format stay. Format 2 "
+          "messages signed for the old id will be rejected.")
+    data = dict(cfg.data)
+    data["mailbox_id"] = ask_mailbox_id(cfg["remote"], parsed[0])
+    atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
+    print("Pinned mailbox id %s." % parsed[0])
     return 0
 
 
@@ -1419,6 +2202,18 @@ def cmd_set(args):
         if args.value not in ("full", "notice"):
             raise Fail("delivery must be full or notice")
         value = args.value
+    elif args.key == "trigger":
+        if args.value in ("poll", "wake"):
+            raise Fail("trigger %s is not implemented yet; use prompt or doorbell" % args.value)
+        if args.value not in TRIGGERS:
+            raise Fail("trigger must be prompt or doorbell")
+        value = args.value
+    elif args.key == "min_format":
+        if args.value not in ("1", "2"):
+            raise Fail("min_format must be 1 or 2")
+        value = int(args.value)
+        if value < cfg.min_format:
+            raise Fail("min_format only goes up (it is %d)" % cfg.min_format)
     else:
         if not re.fullmatch(r"\d{1,4}", args.value) or not 15 <= int(args.value) <= 3600:
             raise Fail("poll_seconds must be a number from 15 to 3600")
@@ -1435,8 +2230,8 @@ def cmd_show(args):
     Fail closed: if the fetch fails, nothing is printed. Exits 0 (it may run from a skill)."""
     try:
         cfg = Cfg().load()
-        lock = Lock(cfg)
-        if not lock.acquire():
+        lock = lock_after_reservation(cfg)
+        if lock is None:
             print("Relevo is busy in another session; try again in a moment.")
             return 0
         try:
@@ -1444,11 +2239,12 @@ def cmd_show(args):
             if not ID_RE.fullmatch(args.id):
                 print("not found")
                 return 0
-            rec = state["seen"].get(args.id)
+            key = args.id if args.id in state["seen"] else "m2:" + args.id
+            rec = state["seen"].get(key)
             if not rec:
                 print("not found")
                 return 0
-            if rec["status"] in ("rejected", "expired"):
+            if rec["status"] in ("rejected", "expired", "newer"):
                 print("That message was %s and is never shown." % rec["status"])
                 return 0
             try:
@@ -1456,7 +2252,7 @@ def cmd_show(args):
             except Fail as e:
                 print("Relevo could not check the mailbox (%s). Nothing shown." % e)
                 return 0
-            res = check_mailbox(cfg, state, tip, now_ts(), only=args.id)
+            res = check_mailbox(cfg, state, tip, now_ts(), only=key)
             save_state(cfg, state)
             if res.blocked:
                 print("Relevo: %s" % res.blocked)
@@ -1498,12 +2294,24 @@ def cmd_status(args):
     print("me:         %s" % cfg["me"])
     print("remote:     %s (branch %s)" % (cfg["remote"], cfg["branch"]))
     print("delivery:   %s, poll every %ss" % (cfg.get("delivery", "full"), cfg.get("poll_seconds", 60)))
+    print("trigger:    %s%s" % (cfg.trigger, " (ring pending)" if cfg.trigger == "doorbell" and ring_pending(cfg, st)
+                                 else ""))
+    print("formats:    reads 1 and 2; accepts from %d (min_format)" % cfg.min_format)
+    pin = cfg.mailbox_pin
+    print("mailbox id: %s" % (pin or ("MALFORMED PIN: no format 2 message is delivered" if cfg.get("mailbox_id")
+                                     else "not pinned (format 2 messages are not checked)")))
     pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
     print("pinned signers (%d):" % len(pinned))
     for e in pinned:
         print("  " + describe(e))
     try:
-        _, current, conflicts, invalid = mailbox_state(cfg, local_tip(cfg))
+        tip = local_tip(cfg)
+        _, current, conflicts, invalid = mailbox_state(cfg, tip)
+        parsed = parse_mailbox_file(read_blob(cfg.mailbox, tip, MAILBOX_PATH))
+        if parsed and pin and parsed[0] != pin:
+            print("WARNING:    the mailbox now says id %s; not accepted (see `relevo reset-mailbox-id`)" % parsed[0])
+        elif parsed and not pin:
+            print("            the mailbox has an id: run `relevo trust` in a terminal to pin it")
         added = [e for e in current if e not in pinned]
         removed = [e for e in pinned if e not in current]
         if added or removed or invalid or conflicts:
@@ -1523,6 +2331,9 @@ def cmd_status(args):
     rev, _ = parse_revoked(cfg.revoked.read_text()) if cfg.revoked.is_file() else ([], [])
     print("revoked keys: %d%s" % (len(rev), "" if cfg.revoked.is_file() else " (FILE MISSING: nothing is delivered)"))
     print("last fetch: %s" % (iso(st["last_fetch"]) if st.get("last_fetch") else "never"))
+    if st.get("failures"):
+        print("backoff:    %d failed fetch(es); ring-triggered fetches wait until %s"
+              % (st["failures"], iso(backoff_until(st))))
     if st.get("for_inbox"):
         print("waiting:    up to %d message(s) left for /relevo:inbox" % len(st["for_inbox"]))
     counts = {}
@@ -1551,7 +2362,7 @@ def cmd_log(args):
 # Case is ignored (on macOS the file system does, so RELEVO runs the same program), and $IFS
 # is read as the space the shell turns it into. Prose that names a command (a commit message
 # saying "Relevo show") is asked about too: a false alarm is the safe side.
-SUBCMD = re.compile(r"""(?<![\w-])relevo[\w.-]*["']?\s+["']?(send|init|trust|revoke|set|inbox|show)["']?(?![\w-])""",
+SUBCMD = re.compile(r"""(?<![\w-])relevo[\w.-]*["']?\s+["']?(reset-mailbox-id|send|init|trust|revoke|set|inbox|show)["']?(?![\w-])""",
                     re.IGNORECASE)
 IFS_RE = re.compile(r"\$\{IFS[^}]*\}|\$IFS\b")
 
@@ -1579,10 +2390,11 @@ def cmd_guard(args):
         if not isinstance(cmd, str):
             return 0
         kinds = set(k.lower() for k in SUBCMD.findall(strip_send_heredoc(IFS_RE.sub(" ", cmd))))
-        if kinds & {"init", "trust", "revoke", "set"}:
+        if kinds & {"init", "trust", "revoke", "set", "reset-mailbox-id"}:
             # "ask", not "deny": the TTY check in the command is the real stop, and a deny
             # would hit harmless commands that merely mention these words (git commit, grep).
-            decision, why = "ask", "relevo init/trust/revoke/set are meant to be run by you in a terminal."
+            decision, why = "ask", ("relevo init/trust/revoke/set/reset-mailbox-id are meant to be run by you "
+                                    "in a terminal.")
         elif "send" in kinds:
             decision, why = "ask", "This will send a message to another person through the Relevo mailbox."
         elif kinds & {"inbox", "show"}:
@@ -1610,7 +2422,11 @@ def build_parser():
     s.add_argument("--me", required=True)
     s.add_argument("--signing-key", required=True)
     s.add_argument("--branch", default="main")
+    s.add_argument("--mailbox-id", help="the mailbox id your team gave you (format v2)")
     s.set_defaults(func=cmd_init)
+    s = sub.add_parser("reset-mailbox-id", help="pin a new mailbox id (human, TTY)")
+    s.set_defaults(func=cmd_reset_mailbox_id)
+    sub.add_parser("ring", help="ring the doorbell: look at the mailbox now").set_defaults(func=cmd_ring)
     s = sub.add_parser("trust", help="review and pin changes to allowed_signers (human, TTY)")
     s.set_defaults(func=cmd_trust)
     s = sub.add_parser("send", help="send a message (body on stdin)")
@@ -1631,8 +2447,8 @@ def build_parser():
     s = sub.add_parser("show", help="read one accepted message again")
     s.add_argument("id")
     s.set_defaults(func=cmd_show)
-    s = sub.add_parser("set", help="change delivery or poll_seconds (human, TTY)")
-    s.add_argument("key", choices=["delivery", "poll_seconds"])
+    s = sub.add_parser("set", help="change delivery, poll_seconds, trigger or min_format (human, TTY)")
+    s.add_argument("key", choices=["delivery", "poll_seconds", "trigger", "min_format"])
     s.add_argument("value")
     s.set_defaults(func=cmd_set)
     sub.add_parser("status").set_defaults(func=cmd_status)
