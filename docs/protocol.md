@@ -303,8 +303,8 @@ An agent host (the program around the model) that integrates Relevo:
   fresh id, `created` now and `expires` at most 30 days later; signs it; and adds the
   `.md` and `.sig` in one change. With git it is one signed commit, pushed; on a rejected
   push it fetches, rebuilds and re-signs, with a growing random wait, at most 5 attempts.
-- **Sender floor.** The client remembers the highest `format` it has seen in the mailbox
-  among those it can send, and never sends an older one. A format it can't send stops
+- **Sender floor.** When it sends, the client raises its floor to the `format` the mailbox
+  asks for, if it can send that format, and never sends an older one. A format it can't send stops
   sending ("update Relevo") without raising the floor: if the mailbox later goes back to a
   format it can send, it sends again, never below the floor.
 - **A lost answer.** If a push may have gone through but its answer was lost, the client

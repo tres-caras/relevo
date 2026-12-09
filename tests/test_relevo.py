@@ -595,6 +595,15 @@ class TestShowAndSet(World):
         self.assertNotIn("carol text", shown)
         self.assertIn("no longer passes", shown)
 
+    def test_30b_revoke_refuses_a_damaged_local_list(self):
+        rev = self.tmp / "alice" / "revoked_keys"
+        damaged = rev.read_bytes() + b"ssh-ed25519 AAAAC3Nza\xffC1lZDI1NTE5 old\n"
+        rev.write_bytes(damaged)
+        rc, out = self.run_tty("alice", ["revoke", "carol"], "revoke")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("invalid line", out)
+        self.assertEqual(rev.read_bytes(), damaged)
+
     def test_31_set_needs_tty_and_validates(self):
         cfgfile = self.tmp / "bob" / "config.json"
         rc, out = self.run_tty("bob", ["set", "delivery", "notice"], "")

@@ -40,9 +40,11 @@ class Client:
 
     def readline(self, seconds):
         """One line from the server, failing the test instead of hanging after `seconds`."""
+        import time
         fd = self.p.stdout.fileno()
+        end = time.monotonic() + seconds
         while b"\n" not in self.buf:
-            r, _, _ = select.select([fd], [], [], seconds)
+            r, _, _ = select.select([fd], [], [], max(0.0, end - time.monotonic()))
             if not r:
                 raise AssertionError("the server did not answer within %d s" % seconds)
             chunk = os.read(fd, 65536)
@@ -283,6 +285,21 @@ class McpServerTest(World2):
         self.assertIn("did not confirm", out)
         self.assertEqual(c.call("ping", {})["result"], {})
         self.assertEqual(len(c.elicited), 1)          # B never asked, so never sent
+        self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_19b_a_cancel_behind_the_dialog_answer_still_stops_the_queued_call(self):
+        def answer(m, rid):
+            if len(c.elicited) > 1:
+                return [{"jsonrpc": "2.0", "id": m["id"], "result": {"action": "accept", "content": {"send": True}}}]
+            return [{"jsonrpc": "2.0", "id": 901, "method": "tools/call",
+                     "params": {"name": "relevo_send", "arguments": {"to": "bob", "level": "notify", "body": "B\n"}}},
+                    {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}},
+                    {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 901}}]
+        c = self.client("alice", answer=answer)
+        out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
+        self.assertIn("did not confirm", out)
+        self.assertEqual(c.call("ping", {})["result"], {})
+        self.assertEqual(len(c.elicited), 1)
         self.assertEqual(self.msg_files("bob"), [])
 
     def test_mcp_20_inbox_text_is_returned_exactly(self):

@@ -33,6 +33,17 @@ class TestV2Basics(World2):
         self.hook("bob")
         self.assertNotIn("held v2", self.cli("bob", "show", bad).stdout)
 
+    def test_v2_01c_a_failed_show_keeps_the_read_mark(self):
+        mid = self.put2("alice", "bob", "alice", body="only once\n")
+        self.assertIn("only once", self.context(self.hook("bob")))
+        cur = self.git(self.remote, "show", "main:.relevo/allowed_signers") + "\n"
+        kept = "".join(l + "\n" for l in cur.splitlines() if l.strip() and not l.startswith("alice "))
+        self.forge({".relevo/allowed_signers": ("100644", kept.encode())}, msg="alice out for a while")
+        self.assertNotIn("only once", self.cli("bob", "show", mid).stdout)
+        self.forge({".relevo/allowed_signers": ("100644", cur.encode())}, msg="alice back")
+        self.assertNotIn("only once", json.dumps(self.hook("bob")))
+        self.assertIn("only once", self.cli("bob", "show", mid).stdout)
+
     def test_v2_02_the_same_id_in_both_folders_is_shown_once(self):
         from test_relevo import message
         mid, v1 = message("alice", "bob", body="uno\n")

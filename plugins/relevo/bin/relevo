@@ -2372,7 +2372,10 @@ def cmd_revoke(args):
     for t, b in keys:
         print("  revoke %s (%s)" % (fingerprint(b), t))
     confirm("revoke", "Revoke %s for everyone on this mailbox?" % label)
-    local, _ = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace") if cfg.revoked.is_file() else "")
+    local, bad = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace") if cfg.revoked.is_file() else "")
+    if bad:
+        # Rewriting the list would drop the line, and with it a revocation.
+        raise Fail("your local revoked_keys (%s) has an invalid line; fix it by hand first" % cfg.revoked)
     merged = local + [k for k in keys if k not in local]
     atomic_write(cfg.revoked, "".join("%s %s\n" % k for k in merged))
     print("Revoked locally.")
@@ -2446,6 +2449,10 @@ def cmd_show(args):
                 print("Relevo could not check the mailbox (%s). Nothing shown." % e)
                 return 0
             res = check_mailbox(cfg, state, tip, now_ts(), only=key)
+            # Showing again never changes what was decided: a re-check that fails now (a
+            # signer list edited for a while) must not clear the read mark, or the message
+            # would be delivered again once it verifies.
+            state["seen"][key] = rec
             save_state(cfg, state)
             if res.blocked:
                 print("Relevo: %s" % res.blocked)

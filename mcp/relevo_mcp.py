@@ -100,9 +100,7 @@ class Peer:
         while b"\n" not in self.buf:
             if self.eof:
                 return None
-            wait = None if deadline is None else deadline - time.monotonic()
-            if wait is not None and wait <= 0:
-                return None
+            wait = None if deadline is None else max(0.0, deadline - time.monotonic())
             r, _, _ = select.select([self.fd], [], [], wait)
             if not r:
                 return None
@@ -135,6 +133,22 @@ class Peer:
             if isinstance(msg, dict):
                 return msg
             # Batches and bare values are not MCP messages (2025-06-18): ignored.
+
+    def take_cancellations(self):
+        """Read what the client has already sent, without waiting: a cancellation that came
+        in behind another call's answer must be seen before a queued call runs."""
+        while True:
+            msg = self.read(deadline=time.monotonic())
+            if msg is None:
+                return
+            if msg.get("method") == "notifications/cancelled":
+                params_ = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                rid_ = params_.get("requestId")
+                if isinstance(rid_, (str, int)):
+                    self.cancelled.add(rid_)
+                continue
+            if "method" in msg:
+                self.queue.append(msg)
 
     def request(self, method, params, origin, timeout):
         """A request from the server to the client (elicitation). Returns the `result` object
@@ -188,8 +202,10 @@ def run_relevo(args, stdin=b"", timeout=90):
         except OSError:
             pass
         p.communicate()
-        return 1, ("Relevo did not finish in time, so this send may or may not have gone out. Do not "
-                   "send it again until your user has checked the mailbox repository.")
+        if args[:1] == ["send"]:
+            return 1, ("Relevo did not finish in time, so this send may or may not have gone out. Do "
+                       "not send it again until your user has checked the mailbox repository.")
+        return 1, "Relevo did not finish in time; nothing more is known. Try again later."
     out = out.decode("utf-8", "replace")
     if p.returncode != 0:
         lines = err.decode("utf-8", "replace").strip().splitlines()
@@ -280,6 +296,8 @@ def main():
             continue   # a stray response
         if mid is None:
             continue   # notifications (initialized, cancelled): nothing to do
+        if method == "tools/call":
+            peer.take_cancellations()
         if isinstance(mid, (str, int)) and mid in peer.cancelled:
             peer.cancelled.discard(mid)
             continue   # cancelled while it waited behind another call's dialog: never run
