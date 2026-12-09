@@ -28,6 +28,7 @@ class Client:
         self.answer = answer
         self.answer_ends_call = answer_ends_call
         self.elicited = []
+        self.notes = []       # notifications from the server
         caps = {"elicitation": {}} if elicitation else {}
         r = self.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": caps,
                                      "clientInfo": {"name": "test", "version": "0"}})
@@ -68,7 +69,11 @@ class Client:
                 self.elicited.append(msg["params"])
                 if callable(self.answer):
                     for obj in self.answer(msg, rid):
-                        self.write(obj)
+                        if isinstance(obj, float):
+                            import time
+                            time.sleep(obj)   # a host that sends its next message a moment later
+                        else:
+                            self.write(obj)
                     if self.answer_ends_call:
                         return None
                     continue
@@ -76,6 +81,9 @@ class Client:
                     self.write({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -1, "message": "no"}})
                 else:
                     self.write({"jsonrpc": "2.0", "id": msg["id"], "result": self.answer})
+                continue
+            if "id" not in msg and str(msg.get("method", "")).startswith("notifications/"):
+                self.notes.append(msg)
                 continue
             if msg.get("id") == rid:
                 return msg
@@ -258,6 +266,7 @@ class McpServerTest(World2):
         c.answer = lambda m, rid: late.append(m["id"]) or []
         out, err = c.tool("relevo_send", to="bob", level="notify", body="x\n")
         self.assertIn("did not confirm", out)
+        self.assertIn(late[0], self.withdrawn(c))      # the host is told to close the dialog
         c.write({"jsonrpc": "2.0", "id": late[0], "result": {"action": "accept", "content": {"send": True}}})
         self.assertEqual(c.call("ping", {})["result"], {})
         self.assertEqual(self.msg_files("bob"), [])
@@ -301,6 +310,44 @@ class McpServerTest(World2):
         self.assertEqual(c.call("ping", {})["result"], {})
         self.assertEqual(len(c.elicited), 1)
         self.assertEqual(self.msg_files("bob"), [])
+
+    @staticmethod
+    def withdrawn(c):
+        return [n["params"]["requestId"] for n in c.notes if n.get("method") == "notifications/cancelled"]
+
+    def test_mcp_19c_a_cancel_a_moment_after_the_answer_still_stops_the_queued_call(self):
+        def answer(m, rid):
+            if len(c.elicited) > 1:
+                return [{"jsonrpc": "2.0", "id": m["id"], "result": {"action": "accept", "content": {"send": True}}}]
+            return [{"jsonrpc": "2.0", "id": 903, "method": "tools/call",
+                     "params": {"name": "relevo_send", "arguments": {"to": "bob", "level": "notify", "body": "B\n"}}},
+                    {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}},
+                    0.15,   # the cancellation comes as a separate write, a moment later
+                    {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 903}}]
+        c = self.client("alice", answer=answer)
+        out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
+        self.assertIn("did not confirm", out)
+        self.assertEqual(c.call("ping", {})["result"], {})
+        self.assertEqual(len(c.elicited), 1)          # no second dialog
+        self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_19d_a_cancel_after_the_queued_dialog_opened_closes_it_and_sends_nothing(self):
+        opened = []
+        def answer(m, rid):
+            opened.append(m["id"])
+            if len(c.elicited) > 1:   # the late cancellation, while B's dialog is open
+                return [{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 904}},
+                        {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "accept", "content": {"send": True}}}]
+            return [{"jsonrpc": "2.0", "id": 904, "method": "tools/call",
+                     "params": {"name": "relevo_send", "arguments": {"to": "bob", "level": "notify", "body": "B\n"}}},
+                    {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}}]
+        c = self.client("alice", answer=answer)
+        out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
+        self.assertIn("did not confirm", out)
+        self.assertEqual(c.call("ping", {})["result"], {})
+        self.assertEqual(len(c.elicited), 2)
+        self.assertIn(opened[1], self.withdrawn(c))    # B's dialog is withdrawn
+        self.assertEqual(self.msg_files("bob"), [])     # and the accept that came after is ignored
 
     def test_mcp_20_inbox_text_is_returned_exactly(self):
         a = self.client("alice", answer={"action": "accept", "content": {"send": True}})
