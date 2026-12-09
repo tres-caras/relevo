@@ -287,6 +287,38 @@ class Sessions(World2):
         self.assertEqual(state["routing_told"], sorted(first))   # still known as told while it waits
         self.assertNotIn("waiting there", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
 
+    def test_s21_over_the_cap_open_sessions_go_before_end_markers(self):
+        from test_relevo import load_module
+        mod = load_module()
+        state = {}
+        mod.touch_session(state, "S1", "billing", 1000, ended=True)
+        for i in range(mod.SESSIONS_CAP + 5):
+            mod.touch_session(state, "open%d" % i, "web", 2000 + i)
+        self.assertEqual(len(state["sessions"]), mod.SESSIONS_CAP)
+        self.assertTrue(state["sessions"]["S1"]["ended"])
+
+    def test_s22_a_failed_send_leaves_no_record(self):
+        hook = self.remote / "hooks" / "pre-receive"   # the mailbox refuses every push
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1", cwd="billing",
+                                   input=b"lost\n")
+        self.assertNotEqual(rc, 0)
+        sent = self.tmp / "alice" / "sent.json"
+        self.assertEqual(json.loads(sent.read_text()) if sent.exists() else {}, {})
+
+    def test_s23_a_hold_for_a_message_gone_from_the_mailbox_is_forgotten(self):
+        self.hook_in("alice", "S1", "billing")
+        st = self.tmp / "alice" / "state.json"
+        state = json.loads(st.read_text())
+        state["routing"] = {"m2:20261209T000000Z-0000000000000000": int(state["sessions"]["S1"]["at"])}
+        state["routing_told"] = ["m2:20261209T000000Z-0000000000000000"]
+        st.write_text(json.dumps(state))
+        self.hook_in("alice", "S1", "billing", "UserPromptSubmit")
+        state = json.loads(st.read_text())
+        self.assertEqual(state["routing"], {})
+        self.assertEqual(state["routing_told"], [])
+
 
 class SessionsFormat1(World2):
     def test_s11_format_1_sends_without_re(self):

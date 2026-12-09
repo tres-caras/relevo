@@ -1278,9 +1278,22 @@ def note_sent(cfg, entries, now):
         fcntl.flock(fh, fcntl.LOCK_EX)
         sent = load_sent(cfg)
         sent.update(entries)
+        # Room for these on top of the cap: if the send fails they are taken out again, and
+        # no older record was dropped for them.
         keep = sorted(((v.get("at", 0), k) for k, v in sent.items()
-                       if isinstance(v.get("at"), int) and now - v["at"] < SENT_KEEP), reverse=True)[:SENT_CAP]
+                       if isinstance(v.get("at"), int) and now - v["at"] < SENT_KEEP),
+                      reverse=True)[:SENT_CAP + len(entries)]
         atomic_write(cfg.sent, json.dumps(dict((k, sent[k]) for _, k in keep), sort_keys=True))
+
+
+def forget_sent(cfg, ids):
+    """Take out the records of a send that failed."""
+    with open(str(cfg.home / "sent.lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        sent = load_sent(cfg)
+        if any(i in sent for i in ids):
+            atomic_write(cfg.sent, json.dumps(dict((k, v) for k, v in sent.items() if k not in ids),
+                                              sort_keys=True))
 
 
 def touch_session(state, sid, folder, now, ended=False):
@@ -1297,7 +1310,9 @@ def touch_session(state, sid, folder, now, ended=False):
     ss[sid] = rec
     for k in [k for k, v in ss.items() if now - v.get("at", 0) > 7 * 86400]:
         del ss[k]
-    for k in sorted(ss, key=lambda k: ss[k].get("at", 0))[:max(0, len(ss) - SESSIONS_CAP)]:
+    # Over the cap, open sessions go first: losing one only ends a hold early, while losing
+    # an end marker could hold a reply for a session that is gone.
+    for k in sorted(ss, key=lambda k: (bool(ss[k].get("ended")), ss[k].get("at", 0)))[:max(0, len(ss) - SESSIONS_CAP)]:
         del ss[k]
     return True
 
@@ -1767,7 +1782,8 @@ def hook_run(cfg, event, start=None):
             note_fetch(state, now, True, now)
         notes = history_note(cfg, state, tip)
         notice = cfg.get("delivery", "full") == "notice"
-        res = check_mailbox(cfg, state, tip, now, limit=HOOK_MAX_MESSAGES + min(len(state.get("routing", {})), 20),
+        res = check_mailbox(cfg, state, tip, now, limit=HOOK_MAX_MESSAGES + min(sum(1 for t in state.get("routing", {}).values()
+                                                                    if now - t < HOLD_MAX), 20),
                             deadline=start + HOOK_BUDGET, skip_announced=notice,
                             skip_keys=set(state.get("for_inbox", [])))
         if res.blocked:
@@ -1882,8 +1898,8 @@ def hook_run(cfg, event, start=None):
         for m in shown:
             state.get("routing", {}).pop(m["key"], None)
         routing = state.get("routing", {})
-        for k in [k for k, t in routing.items() if now - t > MAX_TTL]:   # past any message's life
-            del routing[k]
+        for k in [k for k, t in routing.items() if k not in res.present or now - t > 2 * 86400]:
+            del routing[k]   # gone from the mailbox, or long past any hold
         state["routing_told"] = sorted((told | set(m["key"] for m in fresh_wait)) & set(routing))
         # Held replies keep the next hooks checking from the last fetch, so the session that
         # asked gets one on its next prompt without waiting out poll_seconds.
@@ -1985,9 +2001,6 @@ def cmd_inbox(args):
             res = check_mailbox(cfg, state, tip, now, limit=INBOX_MAX_MESSAGES, deadline=deadline)
             sid = current_session()
             touch_session(state, sid, os.getcwd(), now)
-            sent = load_sent(cfg)
-            for m in res.accepted:
-                route(state, sent, m, sid, now)   # only labels: what the person reads is all of it
             if res.blocked:
                 save_state(cfg, state)
                 return say_inbox(args, "Relevo: %s" % res.blocked)
@@ -1997,6 +2010,9 @@ def cmd_inbox(args):
                     break
                 shown.append(m)
                 used += block_len(m)
+            sent = load_sent(cfg)
+            for m in shown:
+                route(state, sent, m, sid, now)   # only labels: what the person reads is all of it
             more = more_waiting(len(res.accepted) - len(shown), res.unchecked)
             notes += res.notes + v2_notes(state, res, always=True)
             if args.json:
@@ -2355,7 +2371,14 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
                                       **({"re": re_id} if re_id else {})}) for r in recipients), created)
     except Exception:
         eprint("note: could not record where this was sent from; a reply will show in any session")
-    commit, tries = publish(cfg, make_files, what)
+    try:
+        commit, tries = publish(cfg, make_files, what)
+    except BaseException:
+        try:
+            forget_sent(cfg, [ids[r] for r in recipients])
+        except Exception:
+            pass
+        raise
     if tries > 1:
         eprint("note: the first push raced with another one; sent on attempt %d" % tries)
     for r in recipients:

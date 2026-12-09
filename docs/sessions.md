@@ -72,6 +72,12 @@ id: it is in the message's delimiter. The confirmation dialog shows it ("Answers
   which sessions are open, so "may still be open" is a guess from when the session was
   last seen. A host that exposed open sessions, and a way to deliver to one, would make
   this exact ([protocol.md](protocol.md), section 10).
+- **Deliver to a session without hooks.** A reply held for a Codex or Cursor session (an
+  `mcp-…` id) waits there until that agent calls `relevo_inbox` or the 30 minutes pass;
+  Claude Code sessions of the same person only tell the person where it waits.
+- **Always learn that a session ended.** If another hook holds the lock for more than 3
+  seconds when a session closes, its end is not recorded; the hold then ends by the time
+  limits above.
 - **Threads.** `re` points to one message; there is no thread id and no history view.
 - **Hide anything.** Every session of the same person can read every message with
   `/relevo:inbox`; holding is about where a message appears first, not about who may read
