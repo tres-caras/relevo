@@ -1192,12 +1192,12 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     state["trouble"] = trouble
     # Past SEEN_CAP, the oldest msg/ decisions go first, held ones included: losing one only
     # costs a check again later. Read ids stay: they keep a message from being shown twice.
-    extra = len(state["seen"]) - SEEN_CAP
-    if extra > 0:
-        old = sorted((r.get("at", ""), k) for k, r in state["seen"].items()
-                     if k.startswith("m2:") and r["status"] in ("rejected", "expired", "newer", "held"))
-        for _, k in old[:extra]:
-            del state["seen"][k]
+    # The cap counts only those decisions, never read ids, so a long history can't make
+    # fresh decisions evaporate and the same files be checked on every run.
+    old = sorted((r.get("at", ""), k) for k, r in state["seen"].items()
+                 if k.startswith("m2:") and r["status"] in ("rejected", "expired", "newer", "held"))
+    for _, k in old[:max(0, len(old) - SEEN_CAP)]:
+        del state["seen"][k]
     return res
 
 

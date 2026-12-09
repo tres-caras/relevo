@@ -711,18 +711,37 @@ Header keys after the envelope, trust, revocation, framing | Closed | Changing a
 - **The person's own hooks keep 0.1.1's fetch rule:** they hold `state.lock` during their
   fetch, at most once per `poll_seconds`, without backoff. They do respect a live
   reservation (no second fetch while a ring's is in flight), and a pending ring lets the next
-  prompt fetch at once unless the backoff says otherwise. `/relevo:inbox` and `relevo show`
-  don't go through the gate: git's own ref locks cover a rare overlap.
+  prompt fetch at once, within the backoff and the 10-second ring minimum, and counts as a
+  ring attempt. `/relevo:inbox` and `relevo show` wait for a reserved fetch to end before
+  their own. Sending, `relevo trust` and `relevo reset-mailbox-id` fetch as in 0.1.1, outside
+  the gate: they are steps a person starts, and git's own ref locks cover a rare overlap.
 - **`last_success` is the existing field `last_fetch`,** now set to the start of the
   successful fetch, so state written by 0.1.1 keeps working.
 - **The digests use git's blob ids** for both files, not `sha256` of their bytes. For change
   detection they are the same; another transport would use its own content ids.
-- **Time bounds:** `ssh-keygen` runs in its own process group, killed on timeout; `git`
-  keeps 0.1.1's per-call timeout. The 512 MB storage watch during a fetch and the size cap on
-  listings are not implemented.
+- **Time bounds:** unattended `git` calls and every `ssh-keygen` run in their own process
+  group, and a timeout kills the whole group. A gated fetch has one bound for the whole
+  operation (13 seconds), below its reservation's deadline (15). `init` and `trust` keep the
+  terminal, so ssh can still ask for a passphrase. The 512 MB storage watch during a fetch
+  and the size cap on listings are not implemented.
 - **`FileChanged` has no matcher.** For that event a matcher names literal files in the
   working directory, so the hook filters `file_path` itself and ignores anything but
   `RELEVO_HOME/ring`.
+
+**Settings fail closed.** A `config.json` value of the wrong type or out of range
+(`min_format`, `delivery`, `trigger`, `poll_seconds`, `mailbox_id`) stops delivery with a
+notice; absent fields take their defaults, so 0.1.1 configs keep working. A pin that is a
+string but not 32 hex characters stops only format 2.
+
+**Cross review.** Another agent (Codex) reviewed the diff for defects and for cases that
+don't follow these rules, and found eight. All are fixed, each with a test: the same id in
+`inbox/` and `msg/` shown twice in one run; a `newer` record kept after its expiry;
+`/relevo:inbox` fetching over a reserved fetch; a gated fetch whose subprocesses could
+outlive its reservation; a prompt that bypassed the ring minimum; a waiter that kept
+fetching after `trigger prompt`; config values accepted by Python's loose equality
+(`true` as 1); held records outside the 10,000 cap. A second pass confirmed the fixes and
+found one more, also fixed: the cap counted read ids too. It also noted that sending and the
+terminal commands still fetch outside the gate; that is deliberate (above).
 
 **Tested with the real binaries:** a 0.1.1 sender reaches a 0.2.0 receiver; a 0.1.1
 receiver ignores `msg/` and records nothing about it; a `RELEVO_HOME` written by 0.1.1 is

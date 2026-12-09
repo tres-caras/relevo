@@ -333,6 +333,29 @@ class TestDoorbell(World2):
         self.assertNotIn("nada", json.dumps(out))
         self.assertIn("no mailbox id is pinned", out["systemMessage"])
 
+    def test_v2_38_the_decision_cap_counts_decisions_not_read_ids(self):
+        for _ in range(3):
+            self.put2("mallory", "bob", "mallory", body="retenido\n")
+        self.hook("bob")
+        mod = self.mod
+        mod.SEEN_CAP = 2
+        cfg = self.cfg("bob")
+        state = self.state("bob")
+        for i in range(50):
+            state["seen"]["2026010%dT000000Z-%016x" % (i % 9 + 1, i)] = {"status": "accepted", "read": True,
+                                                                        "at": "x", "sender": "a", "reason": ""}
+        for k in [k for k in state["seen"] if state["seen"][k]["status"] == "held"]:
+            del state["seen"][k]                       # as if decided long ago and dropped
+        os.environ["RELEVO_HOME"] = str(self.tmp / "bob")
+        try:
+            mod.check_mailbox(cfg, state, mod.local_tip(cfg), time.time())
+        finally:
+            del os.environ["RELEVO_HOME"]
+        held = [k for k, r in state["seen"].items() if r["status"] == "held"]
+        read = [k for k, r in state["seen"].items() if r.get("read")]
+        self.assertEqual(len(held), 2)                 # the cap, counted on decisions only
+        self.assertEqual(len(read), 50)                # read ids are never dropped
+
     # ---- settings and commands ----------------------------------------------------------
     def test_v2_31_set_trigger_and_min_format(self):
         cfgfile = self.tmp / "bob" / "config.json"
