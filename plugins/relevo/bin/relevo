@@ -54,11 +54,12 @@ BODY_CAP = 7000                # characters per message, so one block always fit
 ALLOWED_PATH = ".relevo/allowed_signers"
 REVOKED_PATH = ".relevo/revoked_keys"
 MAILBOX_PATH = ".relevo/mailbox"
-RELEVO_VERSION = "0.3.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
+RELEVO_VERSION = "0.4.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
 
 # Format v2, read side (docs/format-v2.md). Sending stays v1 in this version.
 MSG_NS = "relevo-msg"          # the ssh-keygen namespace of a v2 signature, fixed forever
 MAX_SIG_BYTES = 8192
+MAX_RECIPIENTS = 20            # people per send; 1:n is n signed messages in one commit
 MAILBOX_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 V2_NEW_PER_CHECK = 200         # new msg/ candidates started per check
 SEEN_CAP = 10000               # decision records kept for msg/ files no longer delivered
@@ -2048,8 +2049,14 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
         raise Fail("level 'act' does not exist in Relevo; use notify or suggest")
     if level not in LEVELS:
         raise Fail("level must be notify or suggest")
-    if not PRINCIPAL_RE.fullmatch(to or ""):
-        raise Fail("--to must be a principal like alice")
+    recipients = (to or "").split(",")
+    for r in recipients:
+        if not PRINCIPAL_RE.fullmatch(r):
+            raise Fail("--to must be a principal like alice, or several separated by commas (alice,bob)")
+    if len(set(recipients)) != len(recipients):
+        raise Fail("--to lists the same person twice")
+    if len(recipients) > MAX_RECIPIENTS:
+        raise Fail("--to lists %d people; the limit is %d per send" % (len(recipients), MAX_RECIPIENTS))
     secs = parse_ttl(ttl)
     try:
         body = body_bytes.decode("utf-8")
@@ -2066,21 +2073,28 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
                    "the long part somewhere you both can read (a branch, a document) and send where it is."
                    % (len(body.strip("\n")), BODY_CAP))
     created = int(now_ts())
-    mid = "%s-%s" % (dt.datetime.fromtimestamp(created, dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
-                     secrets.token_hex(8))
-    message_file(1, cfg, to, mid, created, created + secs, level, body)   # the size check, before any fetch
+    stamp_ = dt.datetime.fromtimestamp(created, dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    # One message per recipient, each with its own id and its own signature: 1:n is n
+    # messages 1:1, so every copy is bound to one reader and verified as usual.
+    ids = dict((r, "%s-%s" % (stamp_, secrets.token_hex(8))) for r in recipients)
+    for r in recipients:   # the size check, before any fetch
+        message_file(1, cfg, r, ids[r], created, created + secs, level, body)
     if dry_run:
         # No fetch and nothing recorded: the format is the one the last fetched tip asks for.
         try:
             fmt, _ = sending_format(cfg, local_tip(cfg))
         except Fail as e:
             raise Fail("%s (dry run, against the last fetched mailbox)" % shown(e))
-        _, text, _ = message_file(fmt, cfg, to, mid, created, created + secs, level, body, cfg.mailbox_pin)
-        print("Would send to %s (level %s, format %d), id %s:\n%s" % (to, level, fmt, mid, text))
+        if fmt == 1 and len(recipients) > 1:
+            raise Fail("sending to several people at once needs format 2 (dry run)")
+        for r in recipients:
+            _, text, _ = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, cfg.mailbox_pin)
+            print("Would send to %s (level %s, format %d), id %s:\n%s" % (r, level, fmt, ids[r], text))
         return 0
     pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
-    if to not in set(p for p, _, _ in pinned):
-        eprint("warning: %s is not in your pinned signers; they may not be able to answer or be on the team" % to)
+    for r in recipients:
+        if r not in set(p for p, _, _ in pinned):
+            eprint("warning: %s is not in your pinned signers; they may not be able to answer or be on the team" % r)
     built = {}
 
     def make_files(tip):
@@ -2088,23 +2102,33 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
         if said is not None and said < fmt:
             eprint("warning: the mailbox says format %d, but you already sent format %d; it never goes back"
                    % (said, fmt))
+        if fmt == 1 and len(recipients) > 1:
+            # A format 1 receiver accepts only a commit that adds exactly one file.
+            raise Fail("sending to several people at once needs format 2; send to each one separately")
         key = (fmt, pin if fmt == 2 else None)   # a retry after a new pin builds and signs again
         if key not in built:
-            path, _, data = message_file(fmt, cfg, to, mid, created, created + secs, level, body, pin)
-            files = {path: data}
-            if fmt == 2:
-                files[path[:-3] + ".sig"] = sign_v2(cfg, data)
+            files = {}
+            for r in recipients:
+                path, _, data = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, pin)
+                files[path] = data
+                if fmt == 2:
+                    files[path[:-3] + ".sig"] = sign_v2(cfg, data)
             built[key] = files
         built["last"] = fmt
         return built[key]
 
-    commit, tries = publish(cfg, make_files, "relevo: message %s to %s" % (mid, to))
+    if len(recipients) == 1:
+        what = "relevo: message %s to %s" % (ids[recipients[0]], recipients[0])
+    else:
+        what = "relevo: %d messages to %s" % (len(recipients), ", ".join(recipients))
+    commit, tries = publish(cfg, make_files, what)
     if tries > 1:
         eprint("note: the first push raced with another one; sent on attempt %d" % tries)
-    if built["last"] == 2:
-        print("sent %s to %s (level %s, format 2), commit %s" % (mid, to, level, commit))
-    else:
-        print("sent %s to %s (level %s), commit %s" % (mid, to, level, commit))
+    for r in recipients:
+        if built["last"] == 2:
+            print("sent %s to %s (level %s, format 2), commit %s" % (ids[r], r, level, commit))
+        else:
+            print("sent %s to %s (level %s), commit %s" % (ids[r], r, level, commit))
     return 0
 
 
@@ -2575,7 +2599,7 @@ def build_parser():
     s = sub.add_parser("trust", help="review and pin changes to allowed_signers (human, TTY)")
     s.set_defaults(func=cmd_trust)
     s = sub.add_parser("send", help="send a message (body on stdin)")
-    s.add_argument("--to", required=True)
+    s.add_argument("--to", required=True, help="recipient, or several separated by commas (format 2)")
     s.add_argument("--level", required=True)
     s.add_argument("--ttl", default="7d")
     s.add_argument("--dry-run", action="store_true")

@@ -1,0 +1,4 @@
+# Private test keys stay local: make_vectors.py creates new ones if they are missing
+*
+!*.pub
+!.gitignore

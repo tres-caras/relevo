@@ -1,0 +1,40 @@
+{
+ "name": "halt-bad-local-pinned-file",
+ "section": "2",
+ "description": "The receiver's own pinned signers file has an invalid line: nothing is delivered.",
+ "receiver": {
+  "me": "bob",
+  "now": "2026-12-09T12:00:00Z",
+  "pinned_allowed_signers": "alice namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHjd5AOK0iQ56D9ub3IO29odgYSUSDV/Tyr8RYGkxsvK\ngarbage line\n",
+  "local_revoked_keys": "",
+  "mailbox_pin": "7f3a0c1e9b2d4a6f8c0e1d3b5a7f9c2e"
+ },
+ "mailbox": {
+  "files": [
+   {
+    "path": ".relevo/mailbox",
+    "mode": "100644",
+    "base64": "cmVsZXZvLW1haWxib3g6IDIKaWQ6IDdmM2EwYzFlOWIyZDRhNmY4YzBlMWQzYjVhN2Y5YzJlCmZvcm1hdDogMgo="
+   },
+   {
+    "path": ".relevo/allowed_signers",
+    "mode": "100644",
+    "base64": "YWxpY2UgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJSGpkNUFPSzBpUTU2RDl1YjNJTzI5b2RnWVNVU0RWL1R5cjhSWUdreHN2Swpib2IgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJS1NudXBHbnY4R3NaRG54ZjNiQ1FUbS9oZTJWb3J2T0djamh2MHFXU01heQpjYXJvbCBuYW1lc3BhY2VzPSJnaXQiIHNzaC1lZDI1NTE5IEFBQUFDM056YUMxbFpESTFOVEU1QUFBQUlHSmhRa3ltSzFQdUtvQVkxTCtKdjdpZzJnUytEajNnbDlqMEZiMEFERzR4Cg=="
+   },
+   {
+    "path": "msg/bob/20261209T110000Z-a1b2c3d400000033.md",
+    "mode": "100644",
+    "base64": "cmVsZXZvOiAyCm1haWxib3g6IDdmM2EwYzFlOWIyZDRhNmY4YzBlMWQzYjVhN2Y5YzJlCmZyb206IGFsaWNlCnRvOiBib2IKaWQ6IDIwMjYxMjA5VDExMDAwMFotYTFiMmMzZDQwMDAwMDAzMwpleHBpcmVzOiAyMDI2LTEyLTE2VDExOjAwOjAwWgpjcmVhdGVkOiAyMDI2LTEyLTA5VDExOjAwOjAwWgpsZXZlbDogbm90aWZ5Ci0tLQpUaGUgcGF5bWVudHMgQVBJIGNoYW5nZWQ6IGFtb3VudCBpcyBub3cgaW4gY2VudHMuCg=="
+   },
+   {
+    "path": "msg/bob/20261209T110000Z-a1b2c3d400000033.sig",
+    "mode": "100644",
+    "base64": "LS0tLS1CRUdJTiBTU0ggU0lHTkFUVVJFLS0tLS0KVTFOSVUwbEhBQUFBQVFBQUFETUFBQUFMYzNOb0xXVmtNalUxTVRrQUFBQWdlTjNrQTRyU0pEbm9QMjV2Y2c3YjJoMkJoSgpSSU5YOVBLdnhGZ2FUR3k4b0FBQUFLY21Wc1pYWnZMVzF6WndBQUFBQUFBQUFHYzJoaE5URXlBQUFBVXdBQUFBdHpjMmd0ClpXUXlOVFV4T1FBQUFFQWI3a2NIVTQ5d1FpYU9yMlhSU3VsajQwUjgvbkJDRjVxdzhMU1ZtZUhWTUVjenlVRlF5NzF0MzAKdnZlamI2QXdaZ3dqb29ZNmdLSkttRitkeVh1cDBPCi0tLS0tRU5EIFNTSCBTSUdOQVRVUkUtLS0tLQo="
+   }
+  ]
+ },
+ "expect": {
+  "halt": true,
+  "messages": {}
+ }
+}

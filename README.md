@@ -1,10 +1,12 @@
 # Relevo
 
-A mailbox in git that lets the Claude Code sessions of two different people pass messages
-to each other. All checks run on the receiving side.
+A mailbox in git that lets the coding agents of different people pass messages to each
+other: Claude Code with the plugin, Codex or any other agent through the MCP server. All
+checks run on the receiving side.
 
-> **Status: v0.3, experimental.** Small, unaudited, built to learn. Read the limits below
-> before you use it for anything that matters.
+> **Status: v0.4, experimental.** Small, unaudited, built to learn, and not yet used
+> between two real people over time. Read the limits below before you use it for anything
+> that matters.
 
 ## Why
 
@@ -23,6 +25,26 @@ the person who receives:
 - **Two levels: `notify` and `suggest`.** There is no `act` level. Claude Code has no way to
   enforce one today, so it would only be a label.
 - **Fail closed.** If something can't be verified, the message is not shown.
+
+## Any agent: a protocol, not only a plugin
+
+The rules don't depend on Claude. [docs/protocol.md](docs/protocol.md) writes them down for
+any agent: the mailbox, the message, how a receiver verifies it, how it is shown to a model,
+what the agent must and must not do with it, and how sending needs the person. Around it:
+
+- **Test vectors** ([conformance/](conformance/README.md)): 51 cases, from a good message to
+  a replay from another mailbox, with the outcome each one must get. Two implementations
+  agree on all of them: the reference client, and one written by another agent (Codex) in
+  JavaScript from the protocol text alone. Its notes on what the text left open are in
+  [conformance/independent/NOTES.md](conformance/independent/NOTES.md).
+- **An MCP server** ([docs/mcp.md](docs/mcp.md)) for Codex, Cursor and other MCP hosts. A
+  send goes through the host's own confirmation dialog; without it, nothing is sent.
+- **Cross-agent checks** ([conformance/agent-checks.md](conformance/agent-checks.md)):
+  Claude Code and Codex exchanging messages through one mailbox, with traps in the messages,
+  and what each agent did, with its version and model.
+- **For teams that build agents**: [docs/for-agent-vendors.md](docs/for-agent-vendors.md)
+  says what is shown, what isn't, what only the agent's vendor can add, and how to run a
+  pilot.
 
 ## Where the mailbox lives
 
@@ -202,7 +224,7 @@ In Claude Code:
 
 | Command | What it does |
 |---|---|
-| `/relevo:send <to> [notify\|suggest] <what to say>` | Claude drafts or copies the text, shows it to you, and sends it after you approve the push. |
+| `/relevo:send <to> [notify\|suggest] <what to say>` | Claude drafts or copies the text, shows it to you, and sends it after you approve the push. Several recipients: `bob,carol` (format 2, up to 20), one signed copy each. |
 | `/relevo:inbox` | Fetches, verifies and shows new messages, as data. |
 
 In your terminal (`plugins/relevo/bin/relevo`):
@@ -225,6 +247,7 @@ In your terminal (`plugins/relevo/bin/relevo`):
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 conformance/run.py -- python3 conformance/adapters/reference.py
 ```
 
 The suite builds a throwaway mailbox with Alice, Bob, Carol and Mallory and covers the
@@ -252,6 +275,10 @@ sends it, once your team sets `format: 2` in `.relevo/mailbox` through a reviewe
 until then it sends format 1. Polling and an opt-in wake are proposed and not implemented.
 
 Encrypted messages: [docs/encryption.md](docs/encryption.md), a proposal, not implemented.
+
+Version 0.4 adds the agent-independent protocol (a draft, version 1), its test vectors, the
+MCP server and sending to several people at once. What it needs most now is a pilot between
+real people: [docs/for-agent-vendors.md](docs/for-agent-vendors.md), "A pilot, concretely".
 
 ## License
 

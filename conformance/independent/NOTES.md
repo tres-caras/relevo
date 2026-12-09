@@ -1,0 +1,38 @@
+# Independent Relevo reader notes
+
+Runner final line: `51/51 vectors passed`
+
+The revised protocol and the supplied vectors agree on all 51 outcomes. Ten additional
+checks covered both mailbox-list size boundaries, blob and non-blob modes, a revocation
+directory represented by a descendant, CR at signer-line edges, and invalid UTF-8 in both
+list types.
+
+## Round 1 findings after the revision
+
+| Earlier point | Status in round 2 |
+| --- | --- |
+| Mailbox metadata (§§3.1, 5.5) | Still open in the snapshot interface. The reader uses the local mailbox pin and ignores `.relevo/mailbox` as §3.1 directs. The interface has no field for the optional format floor in §5. |
+| Signer and revocation list syntax (§§3.2–3.3) | Settled in part. §3.2 permits a bare key or exactly `namespaces="git"`, defines whitespace and comments, and makes invalid UTF-8 invalidate its line. §3.3 adopts the whitespace and comment rules. Both lists still accept canonical standard base64 with or without padding, require the declared type to match the SSH blob type, and require OpenSSH to recognize the key. The revocation list uses the same key type allowlist and per-line UTF-8 rules. §3.3 does not explicitly carry those two rules over. |
+| List files and missing inputs (§§3.2–3.3) | Settled. An absent or ineligible mailbox signer list grants no trust. Any blob mode is eligible up to 262144 bytes. An absent mailbox revocation list contributes no revocations. A present one must have mode `100644`, fit within the same limit, and have valid lines. A missing or invalid local revocation list or pinned signer list halts delivery. An empty local revocation list is valid. |
+| Intersecting signer lists (§§2, 3.2, 5.3) | Still open. The reader requires the same fingerprint and principal in both lists. A fingerprint assigned to more than one principal in either list is ambiguous even if intersecting the lists would yield one assignment. Duplicate copies of one assignment are harmless. A valid, unrevoked signature by an ambiguous key is held. |
+| Revocation union (§§2, 3.3, 5.3–5.4) | Still open in the snapshot interface. The reader supplies the union to OpenSSH and checks the local list independently. A standalone invocation has no writable receiver state in which to retain revocations for the next run, as §2 requires of a stateful receiver. |
+| Discovery and competing file errors (§5.1 and the conformance README) | Still open in the protocol. The README calls for a result for badly named files. The reader tries every path below `msg/<me>/` except `.sig` companions, rejects nested candidates as `bad-name`, and checks name, mode, companion presence, then size. It assumes unique tree paths and base64-encoded file contents. |
+| Envelope grammar (§§4, 5.1–5.2) | Settled in part. §4 limits versions to one through four digits with no leading zero and rejects CR in header lines while allowing it in the body. The reader verifies the original bytes and removes body CR during §6.4 cleaning. It still applies the ID regex alone, without checking the ID's date or its relation to `created`. It decodes a UTF-8 BOM as a character, so a BOM before the envelope fails parsing and one in the body is removed by §6.4. |
+| OpenSSH diagnostics (§§4, 5.3) | Still open. The reader extracts the SHA-256 fingerprint from OpenSSH's output with `LC_ALL=C`. If `verify` fails but `check-novalidate` succeeds for a key already effective under the claimed principal, the reader reports `bad-signature`. §5.3 does not specify that fallback. The snapshot answer omits the fingerprint on held messages because its schema only supplies an outcome and reason. |
+| Final separator and header errors (§§4, 5.7) | Settled in part. §4 explicitly allows EOF immediately after `---` and gives it an empty body. The reason-code split is still a reader choice. An invalid `created`, missing or misspelled `level: ` prefix, CR in a header, or bad separator is `bad-header`. An otherwise well-formed level line with an unsupported or empty value is `bad-level`. |
+| Time boundaries (§§4, 5.8) | Settled. §5.8 defines `now >= expires` as expired, includes exactly 300 seconds of future skew and exactly 2592000 seconds of lifetime, and excludes invalid UTC dates, hour 24, and second 60. The reader checks whole-second timestamps by round-tripping them through Node. |
+| Stateful delivery and model output (§§5–6) | Still open in the snapshot interface. Replay records, held-key status changes, framing, delivery limits, and read receipts require a stateful or model-facing host. The CLI returns the full body after §6.4 cleaning as the README specifies. |
+
+## New ambiguities
+
+- **Future-version headers (§§4, 5.2, 5.6).** Section 4's CR rule refers to lines
+  through `---`, while the frozen envelope ends at `expires` and step 6 returns
+  `newer` before interpreting the rest. The reader requires UTF-8 throughout and six
+  LF-terminated envelope lines without CR. It leaves the signed suffix opaque when the
+  version is greater than 2.
+- **Blob identity in snapshots (§§3.2–3.3 and the conformance README).** The protocol
+  distinguishes Git object types, while the snapshot supplies only mode and bytes.
+  The reader treats regular-file modes and `120000` as blob indicators. For revocations,
+  a path with descendants is treated as a present directory even if it has no explicit
+  tree entry. The interface cannot distinguish an absent entry from an empty directory
+  omitted by a snapshot producer.

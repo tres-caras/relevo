@@ -1,0 +1,45 @@
+{
+ "name": "reject-md-symlink",
+ "section": "5.1",
+ "description": "The .md is a symlink (git mode 120000).",
+ "receiver": {
+  "me": "bob",
+  "now": "2026-12-09T12:00:00Z",
+  "pinned_allowed_signers": "alice namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHjd5AOK0iQ56D9ub3IO29odgYSUSDV/Tyr8RYGkxsvK\nbob namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKSnupGnv8GsZDnxf3bCQTm/he2VorvOGcjhv0qWSMay\ncarol namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGJhQkymK1PuKoAY1L+Jv7ig2gS+Dj3gl9j0Fb0ADG4x\n",
+  "local_revoked_keys": "",
+  "mailbox_pin": "7f3a0c1e9b2d4a6f8c0e1d3b5a7f9c2e"
+ },
+ "mailbox": {
+  "files": [
+   {
+    "path": ".relevo/mailbox",
+    "mode": "100644",
+    "base64": "cmVsZXZvLW1haWxib3g6IDIKaWQ6IDdmM2EwYzFlOWIyZDRhNmY4YzBlMWQzYjVhN2Y5YzJlCmZvcm1hdDogMgo="
+   },
+   {
+    "path": ".relevo/allowed_signers",
+    "mode": "100644",
+    "base64": "YWxpY2UgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJSGpkNUFPSzBpUTU2RDl1YjNJTzI5b2RnWVNVU0RWL1R5cjhSWUdreHN2Swpib2IgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJS1NudXBHbnY4R3NaRG54ZjNiQ1FUbS9oZTJWb3J2T0djamh2MHFXU01heQpjYXJvbCBuYW1lc3BhY2VzPSJnaXQiIHNzaC1lZDI1NTE5IEFBQUFDM056YUMxbFpESTFOVEU1QUFBQUlHSmhRa3ltSzFQdUtvQVkxTCtKdjdpZzJnUytEajNnbDlqMEZiMEFERzR4Cg=="
+   },
+   {
+    "path": "msg/bob/20261209T110000Z-a1b2c3d400000010.md",
+    "mode": "120000",
+    "base64": "Li4vLi4vLnJlbGV2by9tYWlsYm94"
+   },
+   {
+    "path": "msg/bob/20261209T110000Z-a1b2c3d400000010.sig",
+    "mode": "100644",
+    "base64": "LS0tLS1CRUdJTiBTU0ggU0lHTkFUVVJFLS0tLS0KVTFOSVUwbEhBQUFBQVFBQUFETUFBQUFMYzNOb0xXVmtNalUxTVRrQUFBQWdlTjNrQTRyU0pEbm9QMjV2Y2c3YjJoMkJoSgpSSU5YOVBLdnhGZ2FUR3k4b0FBQUFLY21Wc1pYWnZMVzF6WndBQUFBQUFBQUFHYzJoaE5URXlBQUFBVXdBQUFBdHpjMmd0ClpXUXlOVFV4T1FBQUFFQmd3UWkyNHM5c2k2OTNrZFJrZTVKREdXVVBDNDBEWFZDTVEzOUVXTGJLOGNhRGlNWUVqSVdlRHoKYmR1Z0pLcFFZRGRSMGRlUDNpTjJzazJRcUY4dTRECi0tLS0tRU5EIFNTSCBTSUdOQVRVUkUtLS0tLQo="
+   }
+  ]
+ },
+ "expect": {
+  "halt": false,
+  "messages": {
+   "20261209T110000Z-a1b2c3d400000010.md": {
+    "outcome": "rejected",
+    "reason": "not-regular"
+   }
+  }
+ }
+}
