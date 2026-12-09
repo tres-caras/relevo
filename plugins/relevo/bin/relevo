@@ -68,6 +68,7 @@ SESSION_FRESH = 7200           # ...and only while that session was active this 
 SENT_KEEP = 60 * 86400         # how long the local record of where each send came from is kept
 SENT_CAP = 2000
 SESSIONS_CAP = 200
+ROUTING_CAP = 200
 MAILBOX_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 V2_NEW_PER_CHECK = 200         # new msg/ candidates started per check
 SEEN_CAP = 10000               # decision records kept for msg/ files no longer delivered
@@ -1259,6 +1260,7 @@ def folder_label(path):
 def sent_record_ok(k, v):
     return (isinstance(k, str) and ID_RE.fullmatch(k) is not None and isinstance(v, dict)
             and isinstance(v.get("to"), str) and isinstance(v.get("at"), int) and not isinstance(v["at"], bool)
+            and 0 <= v["at"] < 10 ** 11
             and (v.get("session") is None or (isinstance(v["session"], str) and SESSION_RE.fullmatch(v["session"])))
             and (v.get("dir") is None or isinstance(v["dir"], str))
             and (v.get("what") is None or (isinstance(v["what"], str) and len(v["what"]) <= 80)))
@@ -1355,11 +1357,12 @@ def route(state, sent, m, sid, now):
     return now - routing[m["key"]] < HOLD_MAX and now + HOLD_MAX < m.get("expires_ts", 0)
 
 
-def asked_what(o, now):
-    """at 14:32: "the first words…" (what the person sent, as noted on this computer)."""
+def asked_what(o, now, words=False):
+    """at 14:32, and with words=True: "the first words…" of what the person sent. The words
+    go to the person only, never to the model: they may quote someone else."""
     out = "at %s" % when(o["at"], now)
-    if o.get("what"):
-        out += ": " + json.dumps(first_words(o["what"]), ensure_ascii=False)
+    if words and o.get("what"):
+        out += " (" + json.dumps(first_words(o["what"]), ensure_ascii=False) + ")"
     return out
 
 
@@ -1384,7 +1387,7 @@ def waiting_context(msgs, now):
              "not shown here:" % ("a" if len(msgs) == 1 else str(len(msgs)), "y is" if len(msgs) == 1 else "ies are")]
     for m in msgs[:3]:
         o = m["origin"]
-        lines.append("- from %s, answering what your user asked from %s %s" % (
+        lines.append("- from %s, which says it answers what your user asked from %s %s" % (
             m["from"], "the session in the folder %s" % o["dir"] if o.get("dir") else "another session",
             asked_what(o, now)))
     if len(msgs) > 3:
@@ -1393,6 +1396,19 @@ def waiting_context(msgs, now):
                  "for that session: it shows there as soon as your user writes in that session. If that "
                  "session is not used within 30 minutes, it shows in whichever session is used next.")
     return "\n".join(lines)
+
+
+def waiting_note(msgs, now):
+    """The same, for the person: with the first words of their question, so they know which."""
+    items = []
+    for m in msgs[:3]:
+        o = m["origin"]
+        items.append("a reply from %s to what you asked %s%s" % (
+            m["from"], "from %s " % o["dir"] if o.get("dir") else "", asked_what(o, now, words=True)))
+    if len(msgs) > 3:
+        items.append("%d more" % (len(msgs) - 3))
+    return ("%s: waiting there, it shows as soon as you write in that session; to read it here, /relevo:inbox"
+            % "; ".join(items))
 
 
 # ------------------------------------------------------------------------- framing
@@ -1837,26 +1853,26 @@ def hook_run(cfg, event, start=None):
         sent = load_sent(cfg)
         elsewhere = [m for m in pending if route(state, sent, m, sid, now)]
         pending = [m for m in pending if m not in elsewhere]
-        # Every session the person uses says so once, to them and to Claude (not the text).
-        told = state.get("routing_told")
-        if not isinstance(told, dict):   # 0.5 kept one list for all sessions
+        # Every session the person uses says so once, to them and to Claude (never the text).
+        # Its own key: 0.5 kept "routing_told" as one list for all sessions.
+        told = state.get("told_by_session")
+        if not isinstance(told, dict):
             told = {}
         me = sid or ""
-        fresh_wait = [m for m in elsewhere if me not in told.get(m["key"], [])]
+        fresh_wait = [m for m in elsewhere if me not in told.get(m["key"], [])
+                      and len(told.get(m["key"], [])) < SESSIONS_CAP]
         wait_ctx = waiting_context(fresh_wait, now) if fresh_wait else ""
-        if fresh_wait:
-            dirs = sorted(set(m["origin"]["dir"] or "?" for m in fresh_wait))
-            notes.append("%s from %s, marked as an answer to something sent from another session (folder "
-                         "%s), waiting there: it shows on that session's next prompt; to read it here, "
-                         "/relevo:inbox"
-                         % ("a message" if len(fresh_wait) == 1 else "%d messages" % len(fresh_wait),
-                            summarize_senders(fresh_wait), ", ".join(dirs)))
         shown = []
         for m in pending:   # measured as rendered, with room for the closing note
             if shown and (len(shown) >= HOOK_MAX_MESSAGES
                           or len(frame(shown + [m], "x" * NOTE_ROOM, notice)) + len(wait_ctx) + 2 > HOOK_MAX_CHARS):
                 break
             shown.append(m)
+        if shown and wait_ctx and \
+                len(frame(shown, "x" * NOTE_ROOM, notice)) + len(wait_ctx) + 2 > HOOK_MAX_CHARS:
+            fresh_wait, wait_ctx = [], ""   # no room beside this message: said on the next prompt
+        if fresh_wait:
+            notes.append(waiting_note(fresh_wait, now))
         # Files git failed on are tried again at the next fetch, not on every prompt.
         retry = [k for k in res.unchecked_keys if k not in state.get("trouble", [])]
         more = more_waiting(len(pending) - len(shown), len(retry))
@@ -1945,9 +1961,11 @@ def hook_run(cfg, event, start=None):
         routing = state.get("routing", {})
         for k in [k for k, t in routing.items() if k not in res.present or now - t > 2 * 86400]:
             del routing[k]   # gone from the mailbox, or long past any hold
+        for k in sorted(routing, key=lambda k: routing[k])[:max(0, len(routing) - ROUTING_CAP)]:
+            del routing[k]
         for m in fresh_wait:
             told[m["key"]] = (told.get(m["key"], []) + [me])[-SESSIONS_CAP:]
-        state["routing_told"] = dict((k, v) for k, v in told.items() if k in routing and isinstance(v, list))
+        state["told_by_session"] = dict((k, v) for k, v in told.items() if k in routing and isinstance(v, list))
         # Held replies keep the next hooks checking from the last fetch, so the session that
         # asked gets one on its next prompt without waiting out poll_seconds.
         state["backlog"] = (more is not None and not overflow) or bool(elsewhere)

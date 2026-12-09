@@ -308,7 +308,8 @@ An agent host (the program around the model) that integrates Relevo:
 - MAY route a reply (a message whose `re` names a message its person sent) to the session
   it was sent from, showing it there first and only telling the person about it elsewhere,
   for a bounded time. It SHOULD tell the person in every session they use, and MAY tell that
-  session's agent who answered and what it answers, but not the reply's text. It MUST still let the person read it from any session, MUST only do
+  session's agent who answered and when and from where the question was sent, but not the
+  reply's text nor words from the question (they may quote a third party). It MUST still let the person read it from any session, MUST only do
   this for a reply from the person the original message went to, MUST NOT hold a message
   so long that it could expire unseen, and MUST present the link as the sender's claim
   ("bob says this answers…"), never as a fact the client checked.

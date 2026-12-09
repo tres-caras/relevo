@@ -72,16 +72,17 @@ class Sessions(World2):
         asked, reply = self.ask_and_answer()
         other = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
         self.assertNotIn("the answer is 42", json.dumps(other))
-        self.assertIn("marked as an answer to something sent from another session (folder billing), waiting there",
-                      other["systemMessage"])
+        self.assertIn('a reply from bob to what you asked from billing at ', other["systemMessage"])
+        self.assertIn('("what is the answer?"): waiting there', other["systemMessage"])
         again = self.hook_in("alice", "S2", "web", "UserPromptSubmit")    # told once, not on every prompt
         self.assertNotIn("waiting there", json.dumps(again))
         mine = self.hook_in("alice", "S1", "billing", "UserPromptSubmit")
         ctx = self.context(mine)
         self.assertIn("the answer is 42", ctx)
         self.assertIn('re="%s"' % asked, ctx)
-        self.assertIn("(bob says this answers your message %s, which you sent from this session at " % asked, ctx)
-        self.assertIn(': "what is the answer?".)', ctx)
+        self.assertRegex(ctx, r"\(bob says this answers your message %s, which you sent from this session at "
+                              r"\d\d:\d\d\.\)" % asked)
+        self.assertNotIn("what is the answer?", ctx)   # the person's words go to the person only
         self.assertIn("marked as a reply to what this session sent", mine["systemMessage"])
         self.assertNotIn("the answer is 42", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
 
@@ -244,6 +245,10 @@ class Sessions(World2):
         d[asked]["at"] = "yesterday"
         sent.write_text(json.dumps(d))
         self.assertIn("the answer is 42", self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+        d[asked]["at"] = 10 ** 30                     # an int, but no time a computer can print
+        sent.write_text(json.dumps(d))
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", asked], input=b"and again\n")
+        self.assertIn("and again", self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
         rc, out, err = self.run_in("alice", ["inbox"], sid="S2", cwd="web")
         self.assertEqual(rc, 0, err)
 
@@ -270,6 +275,8 @@ class Sessions(World2):
         for ctx in (first, second):   # never both at once; one long block alone may pass by its notes
             self.assertEqual(("AAAA" in ctx) + ("BBBB" in ctx), 1, ctx[:200])
             self.assertLessEqual(len(ctx), 8000 if "BBBB" in ctx else 8300)
+        self.assertIn("AAAA", first + second)       # and both do arrive
+        self.assertIn("BBBB", first + second)
 
     def test_s20_the_hold_is_not_restarted_and_the_person_is_told_once(self):
         asked, reply = self.ask_and_answer()
@@ -277,7 +284,7 @@ class Sessions(World2):
         st = self.tmp / "alice" / "state.json"
         state = json.loads(st.read_text())
         first = dict(state["routing"])
-        self.assertEqual(state["routing_told"], dict((k, ["S2"]) for k in first))
+        self.assertEqual(state["told_by_session"], dict((k, ["S2"]) for k in first))
         state["backlog"] = False
         state["last_attempt"] = 0
         st.write_text(json.dumps(state))
@@ -285,7 +292,7 @@ class Sessions(World2):
         state = json.loads(st.read_text())
         self.assertEqual(state["routing"], first)       # same start: the 30 minutes don't begin again
         self.assertNotIn("waiting there", json.dumps(later))
-        self.assertEqual(state["routing_told"], dict((k, ["S2"]) for k in first))   # still known while it waits
+        self.assertEqual(state["told_by_session"], dict((k, ["S2"]) for k in first))   # still known while it waits
         self.assertNotIn("waiting there", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
 
     def test_s21_over_the_cap_open_sessions_go_before_end_markers(self):
@@ -341,10 +348,13 @@ class Sessions(World2):
         for sid, folder in (("S2", "web"), ("S3", "docs")):
             out = self.hook_in("alice", sid, folder, "UserPromptSubmit")
             self.assertIn("waiting there", out["systemMessage"])
+            self.assertIn('a reply from bob to what you asked from billing at ', out["systemMessage"])
+            self.assertIn('("what is the answer?")', out["systemMessage"])   # the person recognises it
             ctx = self.context(out)
             self.assertIn("verified reply is waiting for another of your user's sessions", ctx)
-            self.assertIn('from bob, answering what your user asked from the session in the folder billing at ', ctx)
-            self.assertIn('"what is the answer?"', ctx)
+            self.assertIn("from bob, which says it answers what your user asked from the session in the folder "
+                          "billing at ", ctx)
+            self.assertNotIn("what is the answer?", ctx)   # own words may quote someone: not for the model
             self.assertIn("ask whether they want to read it here (/relevo:inbox)", ctx)
             self.assertNotIn("the answer is 42", json.dumps(out))
             self.assertIsNone(self.hook_in("alice", sid, folder, "UserPromptSubmit"))   # once per session
@@ -364,24 +374,55 @@ class Sessions(World2):
 
     def test_s28_state_from_0_5_still_works(self):
         asked, reply = self.ask_and_answer()
+        sent = self.tmp / "alice" / "sent.json"
+        d = json.loads(sent.read_text())
+        del d[asked]["what"]                          # a record written by 0.5
+        sent.write_text(json.dumps(d))
         st = self.tmp / "alice" / "state.json"
         state = json.loads(st.read_text())
+        state["routing"] = {"m2:" + reply: int(state["sessions"]["S1"]["at"]) - 60}   # held by 0.5
         state["routing_told"] = ["m2:" + reply]      # 0.5 kept one list for every session
         st.write_text(json.dumps(state))
         out = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
         self.assertIn("waiting there", out["systemMessage"])
+        self.assertNotIn("the answer is 42", json.dumps(out))
+        state = json.loads(st.read_text())
+        self.assertEqual(state["routing"], {"m2:" + reply: int(state["sessions"]["S1"]["at"]) - 60})   # same hold
+        self.assertEqual(state["routing_told"], ["m2:" + reply])   # 0.5's own key is left as it was
+
+    def test_s29_no_room_beside_a_long_message_means_the_next_prompt(self):
+        asked, reply = self.ask_and_answer()
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"L" * 7000 + b"\n")
+        first = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        ctx = self.context(first)
+        self.assertIn("LLLL", ctx)
+        self.assertNotIn("waiting for another of your user's sessions", ctx)
+        self.assertLessEqual(len(ctx), 8000)
+        self.assertNotIn("waiting there", first["systemMessage"])
+        second = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        self.assertIn("waiting for another of your user's sessions", self.context(second))
+        self.assertIn("waiting there", second["systemMessage"])
+
+    def test_s30_a_reply_stops_being_announced_after_the_cap(self):
+        asked, reply = self.ask_and_answer()
+        st = self.tmp / "alice" / "state.json"
+        self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        state = json.loads(st.read_text())
+        state["told_by_session"]["m2:" + reply] = ["X%d" % i for i in range(200)]
+        st.write_text(json.dumps(state))
+        self.assertIsNone(self.hook_in("alice", "S9", "other", "UserPromptSubmit"))
 
     def test_s23_a_hold_for_a_message_gone_from_the_mailbox_is_forgotten(self):
         self.hook_in("alice", "S1", "billing")
         st = self.tmp / "alice" / "state.json"
         state = json.loads(st.read_text())
         state["routing"] = {"m2:20261209T000000Z-0000000000000000": int(state["sessions"]["S1"]["at"])}
-        state["routing_told"] = {"m2:20261209T000000Z-0000000000000000": ["S2"]}
+        state["told_by_session"] = {"m2:20261209T000000Z-0000000000000000": ["S2"]}
         st.write_text(json.dumps(state))
         self.hook_in("alice", "S1", "billing", "UserPromptSubmit")
         state = json.loads(st.read_text())
         self.assertEqual(state["routing"], {})
-        self.assertEqual(state["routing_told"], {})
+        self.assertEqual(state["told_by_session"], {})
 
 
 class SessionsFormat1(World2):
