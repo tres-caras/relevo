@@ -24,7 +24,9 @@ exact dialog counts: each dialog has an unguessable id that is never reused, an 
 an earlier dialog is dropped, an answer with an error or of the wrong shape is a no, a
 dialog left open for 10 minutes is a no (`RELEVO_MCP_CONFIRM_SECONDS` changes that), and if
 the host cancels the tool call while the dialog is open, nothing is sent even if an
-acceptance arrives afterwards.
+acceptance arrives afterwards. When the server stops waiting for a dialog (it timed out, or
+its tool call was cancelled), it tells the host so (`notifications/cancelled` for that
+dialog's id), so the host can close it.
 
 A host that answers the dialog itself, without the person, is outside what the server can
 check: the server trusts the host to put the question to a person. So does the protocol
@@ -50,7 +52,12 @@ from the client's environment), and a `user:password@` in the mailbox's URL is m
 `relevo_status`. Message text from `relevo_inbox` is returned exactly as verified. A client that runs
 too long is stopped with its git and ssh children, and the agent is told the send may or
 may not have gone out and not to send it again until the person has looked at the mailbox.
-A queued call that the host cancels while another call's dialog is open never runs.
+A queued call that the host cancels while another call's dialog is open never runs. A call
+that waited behind a dialog also waits half a second more before it runs, so a cancellation
+the host sends just after answering that dialog, as a separate write, is still seen; one that
+comes later stops the call at its own dialog, which the server then withdraws (since 0.6.1). A ping
+is answered at once, during that wait too, and a queued call does not run once the host has
+closed the connection.
 
 What MCP can't do: tell the agent that a message arrived. Claude Code's plugin delivers new
 messages when a session starts and on each prompt; through MCP the person asks ("did

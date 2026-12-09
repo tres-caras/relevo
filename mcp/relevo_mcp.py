@@ -27,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-SERVER_VERSION = "0.6.0"
+SERVER_VERSION = "0.6.1"
 HERE = Path(__file__).resolve().parent
 RELEVO = os.environ.get("RELEVO_BIN") or str(HERE.parent / "plugins" / "relevo" / "bin" / "relevo")
 PRINCIPAL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -38,6 +38,7 @@ MAX_RECIPIENTS = 20
 HIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e"
                     "\u2060\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
 CONFIRM_SECONDS = float(os.environ.get("RELEVO_MCP_CONFIRM_SECONDS") or 600)   # how long a dialog may stay open
+QUEUED_GRACE = 0.5   # seconds a call that waited behind a dialog waits for a cancellation before it runs
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 INBOX_DESCRIPTION = (
@@ -95,6 +96,7 @@ class Peer:
     def __init__(self):
         self.client_caps = {}
         self.queue = []      # client requests and notifications read while waiting for an answer
+        self.from_queue = False   # the last message read() returned had waited in the queue
         self.cancelled = set()   # ids of queued client requests the client cancelled meanwhile
         self.buf = b""
         self.eof = False
@@ -125,7 +127,8 @@ class Peer:
 
     def read(self, deadline=None):
         """The next JSON object from the client (None at end of input or at `deadline`)."""
-        if self.queue and deadline is None:
+        self.from_queue = bool(self.queue) and deadline is None
+        if self.from_queue:
             return self.queue.pop(0)
         while True:
             line = self._line(deadline)
@@ -143,11 +146,15 @@ class Peer:
                 return msg
             # Batches and bare values are not MCP messages (2025-06-18): ignored.
 
-    def take_cancellations(self):
-        """Read what the client has already sent, without waiting: a cancellation that came
-        in behind another call's answer must be seen before a queued call runs."""
-        while True:
-            msg = self.read(deadline=time.monotonic())
+    def take_cancellations(self, call_id=None, wait=0.0):
+        """Read what the client has sent: a cancellation that came in behind another call's
+        answer must be seen before a queued call runs. Waits up to `wait` seconds for more,
+        and stops early once `call_id` is cancelled. A host may send the cancellation a moment
+        after the answer, as two writes; without the wait, the queued call would open a dialog
+        the host had already cancelled."""
+        deadline = time.monotonic() + wait
+        while call_id is None or call_id not in self.cancelled:
+            msg = self.read(deadline=deadline)
             if msg is None:
                 return
             if msg.get("method") == "notifications/cancelled":
@@ -156,8 +163,18 @@ class Peer:
                 if isinstance(rid_, (str, int)):
                     self.cancelled.add(rid_)
                 continue
+            if msg.get("method") == "ping" and "id" in msg:
+                self.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})   # never kept waiting
+                continue
             if "method" in msg:
                 self.queue.append(msg)
+
+    def withdraw(self, rid):
+        """Tell the client that the server no longer waits for request `rid`, so the host can
+        close its dialog. An answer that still comes is ignored (request() only takes answers
+        to the request it is waiting for)."""
+        self.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                   "params": {"requestId": rid, "reason": "Relevo is no longer waiting for this answer."}})
 
     def request(self, method, params, origin, timeout):
         """A request from the server to the client (elicitation). Returns the `result` object
@@ -170,6 +187,7 @@ class Peer:
         while True:
             msg = self.read(deadline)
             if msg is None or time.monotonic() > deadline:
+                self.withdraw(rid)
                 return None
             if "method" not in msg:
                 # A response. Only a well-formed one to this request counts; any other is
@@ -182,6 +200,7 @@ class Peer:
             if msg.get("method") == "notifications/cancelled":
                 params_ = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                 if params_.get("requestId") == origin:
+                    self.withdraw(rid)
                     return CANCELLED
                 rid_ = params_.get("requestId")
                 if isinstance(rid_, (str, int)) and any(q.get("id") == rid_ for q in self.queue):
@@ -306,13 +325,16 @@ def main():
         msg = peer.read()
         if msg is None:
             return
+        queued = peer.from_queue   # it waited behind another call's dialog
         method, mid = msg.get("method"), msg.get("id")
         if method is None:
             continue   # a stray response
         if mid is None:
             continue   # notifications (initialized, cancelled): nothing to do
         if method == "tools/call":
-            peer.take_cancellations()
+            peer.take_cancellations(mid, QUEUED_GRACE if queued else 0.0)
+        if queued and peer.eof:
+            continue   # the host closed the connection while this call waited: nobody reads it
         if isinstance(mid, (str, int)) and mid in peer.cancelled:
             peer.cancelled.discard(mid)
             continue   # cancelled while it waited behind another call's dialog: never run
