@@ -14,7 +14,7 @@ Tool | What it does | When the agent may call it
 ---|---|---
 `relevo_status` | what is set up, which mailbox and keys are pinned, how many messages wait or are held; never message text | any time
 `relevo_inbox` | fetches, verifies and returns new messages, framed as data (section 6 of `protocol.md`); marks them read | only when the person asks to read
-`relevo_send` | sends one message, or one per recipient (`bob,carol`, up to 20) | only when the person asked for that message; the person confirms it in the host's dialog
+`relevo_send` | sends one message, or one per recipient (`bob,carol`, up to 20); `re` names the message it answers | only when the person asked for that message; the person confirms it in the host's dialog
 
 **Sending needs the person, every time.** `relevo_send` asks the host to show the person the
 exact recipients, level and whole text (MCP *elicitation*) and sends only if they accept.
@@ -28,11 +28,16 @@ acceptance arrives afterwards.
 
 A host that answers the dialog itself, without the person, is outside what the server can
 check: the server trusts the host to put the question to a person. So does the protocol
-(section 8): consent is the host's job, and the server only refuses to send without it. If they
-decline or cancel, or the host can't show that dialog (a non-interactive run, or a host
+(section 8): consent is the host's job, and the server only refuses to send without it. If the person
+declines or cancels, or the host can't show that dialog (a non-interactive run, or a host
 without elicitation), nothing is sent, and the agent is told why. This was checked with
 Codex 0.174 and 0.175: `codex exec` sends nothing; the interactive Codex shows the dialog,
 and the message leaves only after the person chooses "True".
+
+**Replies and sessions.** Each MCP server is one agent session (`mcp-…`). A message sent
+through it is noted locally as sent from that session, and a reply to it (one that names it
+in `re`) is labelled for that session in `relevo_inbox`, and held for it by the Claude Code
+plugin's hooks of the same person for a while ([sessions.md](sessions.md)).
 
 **Reading through MCP.** `relevo_inbox` marks messages as read once it hands them to the
 host. If the host drops the tool result before the person sees it, those messages are not

@@ -54,12 +54,18 @@ BODY_CAP = 7000                # characters per message, so one block always fit
 ALLOWED_PATH = ".relevo/allowed_signers"
 REVOKED_PATH = ".relevo/revoked_keys"
 MAILBOX_PATH = ".relevo/mailbox"
-RELEVO_VERSION = "0.4.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
+RELEVO_VERSION = "0.5.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
 
 # Format v2, read side (docs/format-v2.md). Sending stays v1 in this version.
 MSG_NS = "relevo-msg"          # the ssh-keygen namespace of a v2 signature, fixed forever
 MAX_SIG_BYTES = 8192
 MAX_RECIPIENTS = 20            # people per send; 1:n is n signed messages in one commit
+# Replies go back to the session that asked (docs/sessions.md).
+SESSION_RE = re.compile(r"[A-Za-z0-9_.:-]{1,100}", re.ASCII)
+HOLD_MAX = 1800                # a reply waits at most this long for the session that asked...
+SESSION_FRESH = 7200           # ...and only while that session was active this recently
+SENT_KEEP = 60 * 86400         # how long the local record of where each send came from is kept
+SENT_CAP = 2000
 MAILBOX_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 V2_NEW_PER_CHECK = 200         # new msg/ candidates started per check
 SEEN_CAP = 10000               # decision records kept for msg/ files no longer delivered
@@ -81,6 +87,7 @@ BATCH = True   # non-interactive: never let ssh prompt (init/trust/revoke turn t
 GIT_DEADLINE = None   # time.monotonic() by which every git call must end (set by hook and inbox)
 TROUBLE_SECONDS = 2.0  # at most this long for a file git failed on before
 EMITTED = False       # the hook's JSON went out: never print a second object after it
+HOOK_SESSION = (None, None)   # (session id, working folder) of the Claude Code session running the hook
 WATCH = None          # SessionStart with the doorbell: the paths Claude Code should watch
 
 # Reading and verifying the mailbox never uses git config from the user or the environment.
@@ -369,6 +376,7 @@ class Cfg:
         self.ring = self.home / "ring"
         self.waiters = self.home / "waiters"
         self.state_path = self.home / "state.json"
+        self.sent = self.home / "sent.json"
         self.lock_path = self.home / "state.lock"
         self.data = None
 
@@ -715,9 +723,14 @@ def parse_v2_rest(head, lines):
     if m.group(1) not in LEVELS:
         raise Reject("level is not allowed (only notify, suggest)")
     head["level"] = m.group(1)
-    if lines[8] != "---":
+    at = 8
+    m = re.fullmatch(r"re: (%s)" % ID_RE.pattern, lines[at], re.ASCII)
+    if m:   # optional: the id of the message this one answers (docs/sessions.md)
+        head["re"] = m.group(1)
+        at += 1
+    if at >= len(lines) or lines[at] != "---":
         raise Reject("unknown or misplaced header line")
-    head["body"] = "\n".join(lines[9:])
+    head["body"] = "\n".join(lines[at + 1:])
     return head
 
 
@@ -1221,6 +1234,95 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     return res
 
 
+# ------------------------------------------------------------------------- sessions
+
+def current_session():
+    """The agent session a command runs in: RELEVO_SESSION (the MCP server sets it), or
+    CLAUDE_CODE_SESSION_ID (Claude Code sets it for the commands a session runs; it is the
+    session_id its hooks get). None in a plain terminal."""
+    for name in ("RELEVO_SESSION", "CLAUDE_CODE_SESSION_ID"):
+        v = os.environ.get(name, "")
+        if SESSION_RE.fullmatch(v):
+            return v
+    return None
+
+
+def folder_label(path):
+    """A short, printable name for a working folder: its last part."""
+    path = str(path or "").rstrip("/")
+    name = re.sub(r"[^A-Za-z0-9._ -]", "?", os.path.basename(path) or path)[:60]
+    return name or None
+
+
+def load_sent(cfg):
+    try:
+        d = json.loads(cfg.sent.read_text())
+    except (OSError, ValueError):
+        return {}
+    return dict((k, v) for k, v in d.items() if isinstance(v, dict)) if isinstance(d, dict) else {}
+
+
+def note_sent(cfg, entries, now):
+    """Remember, on this computer only, where each sent message came from (docs/sessions.md)."""
+    with open(str(cfg.home / "sent.lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        sent = load_sent(cfg)
+        sent.update(entries)
+        keep = sorted(((v.get("at", 0), k) for k, v in sent.items()
+                       if isinstance(v.get("at"), int) and now - v["at"] < SENT_KEEP), reverse=True)[:SENT_CAP]
+        atomic_write(cfg.sent, json.dumps(dict((k, sent[k]) for _, k in keep), sort_keys=True))
+
+
+def touch_session(state, sid, folder, now, ended=False):
+    """Note that agent session `sid` is active (or has ended). True when worth saving."""
+    if not sid:
+        return False
+    ss = state.setdefault("sessions", {})
+    old = ss.get(sid) or {}
+    if not ended and old and not old.get("ended") and now - old.get("at", 0) < 300:
+        return False
+    rec = {"at": now, "dir": folder_label(folder) or old.get("dir")}
+    if ended:
+        rec["ended"] = now
+    ss[sid] = rec
+    for k in [k for k, v in ss.items() if now - v.get("at", 0) > 7 * 86400]:
+        del ss[k]
+    return True
+
+
+def route(state, sent, m, sid, now):
+    """For a message that answers one of ours: note where that one came from (m["origin"])
+    and return True when this message should wait for that session instead of showing in
+    this one (docs/sessions.md). Only a reply from the person it was sent to counts."""
+    rid = m.get("re")
+    o = sent.get(rid) if rid else None
+    if not o or o.get("to") != m.get("from"):
+        return False
+    asked = o.get("session")
+    m["origin"] = {"id": rid, "to": o["to"], "mine": bool(sid) and asked == sid, "dir": o.get("dir"),
+                   "agent": bool(asked)}
+    if not asked or asked == sid:
+        return False
+    s = state.get("sessions", {}).get(asked) or {}
+    if s.get("ended"):
+        return False
+    first = state.setdefault("routing", {}).setdefault(m["key"], now)
+    return now - max(s.get("at", 0), o.get("at", 0)) < SESSION_FRESH and now - first < HOLD_MAX
+
+
+def origin_line(m):
+    o = m.get("origin")
+    if not o:
+        return None
+    if o["mine"]:
+        where = "this session"
+    else:
+        where = "another session" if o.get("agent") else "a terminal"
+        if o.get("dir"):
+            where += ", in the folder %s" % o["dir"]
+    return "(It answers your message %s to %s, sent from %s.)" % (o["id"], o["to"], where)
+
+
 # ------------------------------------------------------------------------- framing
 
 def frame(messages, more_note=None, notice=False):
@@ -1244,10 +1346,14 @@ def frame(messages, more_note=None, notice=False):
     for m, body in zip(messages, bodies):
         attrs = 'from="%s" to="%s" level="%s" id="%s" created="%s" expires="%s" signer="%s"' % (
             m["from"], m["to"], m["level"], m["id"], m["created"], m["expires"], m["signer"])
+        if m.get("re"):
+            attrs += ' re="%s"' % m["re"]
         if notice:
             lines.append("<%s %s>(text not shown; your user can read it with /relevo:inbox)</%s>" % (tag, attrs, tag))
         else:
             lines += ["<%s %s>" % (tag, attrs), body, "</%s>" % tag]
+        if origin_line(m):
+            lines.append(origin_line(m))
     if more_note:
         lines += ["", more_note]
     return "\n".join(lines)
@@ -1519,7 +1625,7 @@ def ring_waiter(cfg, data, seconds=None):
 # ------------------------------------------------------------------------- the hook
 
 def cmd_hook(args):
-    global GIT_DEADLINE, EMITTED, WATCH
+    global GIT_DEADLINE, EMITTED, WATCH, HOOK_SESSION
     start = time.monotonic()
     GIT_DEADLINE = start + HOOK_HARD
     EMITTED = False
@@ -1532,10 +1638,25 @@ def cmd_hook(args):
             data = {}
         if not isinstance(data, dict):
             data = {}
-        if data.get("hook_event_name") in ("UserPromptSubmit", "FileChanged"):
+        if data.get("hook_event_name") in ("UserPromptSubmit", "FileChanged", "SessionEnd"):
             event = data["hook_event_name"]
+        sid = data.get("session_id")
+        HOOK_SESSION = (sid if isinstance(sid, str) and SESSION_RE.fullmatch(sid) else None,
+                        data.get("cwd") if isinstance(data.get("cwd"), str) else None)
         cfg = Cfg()
         if not cfg.exists():
+            return 0
+        if event == "SessionEnd":
+            event = None   # never prints: a reply held for this session is now free to show anywhere
+            cfg.load()
+            lock = Lock(cfg)
+            if HOOK_SESSION[0] and lock.acquire():
+                try:
+                    state = load_state(cfg)
+                    touch_session(state, HOOK_SESSION[0], HOOK_SESSION[1], now_ts(), ended=True)
+                    save_state(cfg, state)
+                finally:
+                    lock.release()
             return 0
         if event == "FileChanged":
             event = None   # runs in the background and never prints
@@ -1569,6 +1690,9 @@ def hook_run(cfg, event, start=None):
     try:
         state = load_state(cfg)
         now = now_ts()
+        sid, folder = HOOK_SESSION
+        if touch_session(state, sid, folder, now):
+            save_state(cfg, state)
         poll = int(cfg.get("poll_seconds", 60))
         doorbell = cfg.trigger == "doorbell"
         # A ring newer than the last successful fetch is fetched at once (no FileChanged hook
@@ -1627,6 +1751,19 @@ def hook_run(cfg, event, start=None):
         pending = [m for m in res.accepted
                    if not (notice and state["seen"].get(m["key"], {}).get("announced")
                            and state["seen"][m["key"]].get("files") == m.get("files"))]
+        # A reply waits for the session that asked while it may still be open (docs/sessions.md).
+        sent = load_sent(cfg)
+        elsewhere = [m for m in pending if route(state, sent, m, sid, now)]
+        pending = [m for m in pending if m not in elsewhere]
+        told = state.get("routing_told", [])
+        fresh_wait = [m for m in elsewhere if m["key"] not in told]
+        state["routing_told"] = [m["key"] for m in elsewhere]
+        if fresh_wait:
+            dirs = sorted(set(m["origin"]["dir"] or "?" for m in fresh_wait))
+            notes.append("%s from %s waiting for the session that asked (folder %s): it shows there on its "
+                         "next prompt; to read it here, /relevo:inbox"
+                         % ("a reply" if len(fresh_wait) == 1 else "%d replies" % len(fresh_wait),
+                            summarize_senders(fresh_wait), ", ".join(dirs)))
         shown, used = [], 0
         for m in pending:
             if shown and (len(shown) >= HOOK_MAX_MESSAGES or used + block_len(m) > HOOK_MAX_CHARS):
@@ -1672,6 +1809,10 @@ def hook_run(cfg, event, start=None):
         if shown:
             parts.append("new message from " + summarize_senders(shown) if len(shown) == 1
                          else "%d new messages from %s" % (len(shown), summarize_senders(shown)))
+            mine = sum(1 for m in shown if (m.get("origin") or {}).get("mine"))
+            if mine:
+                parts.append("a reply to what this session sent" if mine == 1
+                             else "%d replies to what this session sent" % mine)
             if event == "SessionStart" and not notice:
                 # Claude has the text, but a session start is not a turn: nothing is said
                 # until the person writes. Without this, it looks as if nothing arrived.
@@ -1712,7 +1853,14 @@ def hook_run(cfg, event, start=None):
                    **({"files": m["files"]} if "files" in m else {}))
         if reminded:
             state["reminded_at"] = now
-        state["backlog"] = more is not None and not overflow
+        for m in shown:
+            state.get("routing", {}).pop(m["key"], None)
+        routing = state.get("routing", {})
+        for k in [k for k, t in routing.items() if now - t > 86400]:
+            del routing[k]
+        # Held replies keep the next hooks checking from the last fetch, so the session that
+        # asked gets one on its next prompt without waiting out poll_seconds.
+        state["backlog"] = (more is not None and not overflow) or bool(elsewhere)
         state["last_tip"] = tip
         state["held_count"] = len(res.held)
         save_state(cfg, state)
@@ -1808,6 +1956,11 @@ def cmd_inbox(args):
             GIT_DEADLINE = deadline + (INBOX_HARD - INBOX_BUDGET)
             notes = history_note(cfg, state, tip)
             res = check_mailbox(cfg, state, tip, now, limit=INBOX_MAX_MESSAGES, deadline=deadline)
+            sid = current_session()
+            touch_session(state, sid, os.getcwd(), now)
+            sent = load_sent(cfg)
+            for m in res.accepted:
+                route(state, sent, m, sid, now)   # only labels: what the person reads is all of it
             if res.blocked:
                 save_state(cfg, state)
                 return say_inbox(args, "Relevo: %s" % res.blocked)
@@ -1824,6 +1977,10 @@ def cmd_inbox(args):
                 msgs = []
                 for m in shown:
                     d = dict((k, m[k]) for k in fields)
+                    if m.get("re"):
+                        d["re"] = m["re"]
+                    if origin_line(m):
+                        d["answers"] = origin_line(m)
                     d["body"] = clean(m["body"])[:BODY_CAP]
                     msgs.append(d)
                 out = [json.dumps({
@@ -1856,6 +2013,7 @@ def cmd_inbox(args):
             for m in shown:
                 record(state, m["key"], "accepted", m["signer"], "", now, announced=True, read=True,
                        **({"files": m["files"]} if "files" in m else {}))
+                state.get("routing", {}).pop(m["key"], None)
             state["backlog"] = more is not None
             prune_for_inbox(state, res.present)
             state["held_count"] = len(res.held)
@@ -2061,12 +2219,12 @@ def sign_v2(cfg, data):
     return sig
 
 
-def message_file(fmt, cfg, to, mid, created, expires, level, body, pin=None):
+def message_file(fmt, cfg, to, mid, created, expires, level, body, pin=None, re_id=None):
     """The bytes of one message file, and its path, in format 1 (`inbox/`) or 2 (`msg/`,
     bound to `pin`, the mailbox id the format decision was checked against)."""
     if fmt == 2:
-        text = "relevo: 2\nmailbox: %s\nfrom: %s\nto: %s\nid: %s\nexpires: %s\ncreated: %s\nlevel: %s\n---\n%s" % (
-            pin, cfg["me"], to, mid, iso(expires), iso(created), level, body)
+        text = "relevo: 2\nmailbox: %s\nfrom: %s\nto: %s\nid: %s\nexpires: %s\ncreated: %s\nlevel: %s\n%s---\n%s" % (
+            pin, cfg["me"], to, mid, iso(expires), iso(created), level, "re: %s\n" % re_id if re_id else "", body)
         path = "msg/%s/%s.md" % (to, mid)
     else:
         text = "---\nfrom: %s\nto: %s\nid: %s\ncreated: %s\nexpires: %s\nlevel: %s\n---\n%s" % (
@@ -2078,7 +2236,9 @@ def message_file(fmt, cfg, to, mid, created, expires, level, body, pin=None):
     return path, text, data
 
 
-def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
+def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None):
+    if re_id is not None and not ID_RE.fullmatch(re_id):
+        raise Fail("--re must be the id of the message you are answering, like 20261209T161523Z-0ef6662afa9bf756")
     if level == "act":
         raise Fail("level 'act' does not exist in Relevo; use notify or suggest")
     if level not in LEVELS:
@@ -2122,7 +2282,8 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
         if fmt == 1 and len(recipients) > 1:
             raise Fail("sending to several people at once needs format 2 (dry run)")
         for r in recipients:
-            _, text, _ = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, cfg.mailbox_pin)
+            _, text, _ = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, cfg.mailbox_pin,
+                                      re_id if fmt == 2 else None)
             print("Would send to %s (level %s, format %d), id %s:\n%s" % (r, level, fmt, ids[r], text))
         return 0
     pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
@@ -2140,10 +2301,14 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
             # A format 1 receiver accepts only a commit that adds exactly one file.
             raise Fail("sending to several people at once needs format 2; send to each one separately")
         key = (fmt, pin if fmt == 2 else None)   # a retry after a new pin builds and signs again
+        if fmt == 1 and re_id and "warned_re" not in built:
+            eprint("note: format 1 can't say which message this answers; sent without it")
+            built["warned_re"] = True
         if key not in built:
             files = {}
             for r in recipients:
-                path, _, data = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, pin)
+                path, _, data = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, pin,
+                                             re_id if fmt == 2 else None)
                 files[path] = data
                 if fmt == 2:
                     files[path[:-3] + ".sig"] = sign_v2(cfg, data)
@@ -2158,6 +2323,12 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
     commit, tries = publish(cfg, make_files, what)
     if tries > 1:
         eprint("note: the first push raced with another one; sent on attempt %d" % tries)
+    try:   # sent: where it came from, so a reply can go back there. Never fails the send.
+        sid = current_session()
+        note_sent(cfg, dict((ids[r], {"to": r, "session": sid, "dir": folder_label(os.getcwd()), "at": created,
+                                      **({"re": re_id} if re_id else {})}) for r in recipients), created)
+    except Exception:
+        eprint("note: could not record where this was sent from; a reply will show in any session")
     for r in recipients:
         if built["last"] == 2:
             print("sent %s to %s (level %s, format 2), commit %s" % (ids[r], r, level, commit))
@@ -2168,7 +2339,7 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
 
 def cmd_send(args):
     cfg = Cfg().load()
-    return send_message(cfg, args.to, args.level, sys.stdin.buffer.read(), args.ttl, args.dry_run)
+    return send_message(cfg, args.to, args.level, sys.stdin.buffer.read(), args.ttl, args.dry_run, args.re)
 
 
 # ---------------------------------------------------------------- human-only commands
@@ -2644,6 +2815,7 @@ def build_parser():
     s.add_argument("--level", required=True)
     s.add_argument("--ttl", default="7d")
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--re", help="the id of the message this answers (format 2)")
     s.set_defaults(func=cmd_send)
     s = sub.add_parser("inbox", help="show new verified messages")
     s.add_argument("--json", action="store_true")

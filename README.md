@@ -4,7 +4,7 @@ A mailbox in git that lets the coding agents of different people pass messages t
 other: Claude Code with the plugin, Codex or any other agent through the MCP server. All
 checks run on the receiving side.
 
-> **Status: v0.4, experimental.** Small, unaudited, built to learn, and not yet used
+> **Status: v0.5, experimental.** Small, unaudited, built to learn, and not yet used
 > between two real people over time. Read the limits below before you use it for anything
 > that matters.
 
@@ -224,7 +224,7 @@ In Claude Code:
 
 | Command | What it does |
 |---|---|
-| `/relevo:send <to> [notify\|suggest] <what to say>` | Claude drafts or copies the text, shows it to you, and sends it after you approve the push. Several recipients: `bob,carol` (format 2, up to 20), one signed copy each. |
+| `/relevo:send <to> [notify\|suggest] <what to say>` | Claude drafts or copies the text, shows it to you, and sends it after you approve the push. Several recipients: `bob,carol` (format 2, up to 20), one signed copy each. Answering a message: Claude adds `--re <its id>`, and the answer goes back to the session that asked ([docs/sessions.md](docs/sessions.md)). |
 | `/relevo:inbox` | Fetches, verifies and shows new messages, as data. |
 
 In your terminal (`plugins/relevo/bin/relevo`):
@@ -279,6 +279,11 @@ Encrypted messages: [docs/encryption.md](docs/encryption.md), a proposal, not im
 Version 0.4 adds the agent-independent protocol (a draft, version 1), its test vectors, the
 MCP server and sending to several people at once. What it needs most now is a pilot between
 real people: [docs/for-agent-vendors.md](docs/for-agent-vendors.md), "A pilot, concretely".
+
+Version 0.5 sends a reply back to the session that asked: a reply names the message it
+answers (`re`), each send is noted locally with the session it came from, and a reply waits
+for that session while it may still be open ([docs/sessions.md](docs/sessions.md)). Waking
+that session is the next step, and needs the wake proposal above.
 
 ## License
 

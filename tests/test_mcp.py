@@ -309,6 +309,24 @@ class McpServerTest(World2):
         out, _ = self.client("bob").tool("relevo_inbox")
         self.assertIn("ssh://alice@example.test/x.git", out)
 
+    def test_mcp_21_a_reply_from_codex_carries_re_and_comes_back_to_it(self):
+        c = self.client("alice", answer={"action": "accept", "content": {"send": True}})
+        out, err = c.tool("relevo_send", to="bob", level="notify", body="question from codex\n")
+        self.assertFalse(err, out)
+        asked = out.split()[1]
+        out, err = self.client("bob", answer={"action": "accept", "content": {"send": True}}).tool(
+            "relevo_send", to="alice", level="notify", body="answer\n", re=asked)
+        self.assertFalse(err, out)
+        out, _ = c.tool("relevo_inbox")
+        self.assertIn('re="%s"' % asked, out)
+        self.assertIn("sent from this session", out)
+        bad, err = c.tool("relevo_send", to="bob", level="notify", body="x\n", re="../nope")
+        self.assertTrue(err)
+        self.assertEqual(len(c.elicited), 1)
+        dialog = self.client("bob", answer={"action": "decline"})
+        dialog.tool("relevo_send", to="alice", level="notify", body="y\n", re=asked)
+        self.assertIn("Answers: %s" % asked, dialog.elicited[0]["message"])
+
     def test_mcp_18_credentials_in_the_remote_never_reach_the_model(self):
         cfg_path = self.tmp / "bob" / "config.json"
         cfg = json.loads(cfg_path.read_text())
