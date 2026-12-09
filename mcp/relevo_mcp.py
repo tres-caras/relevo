@@ -86,6 +86,7 @@ class Peer:
     def __init__(self):
         self.client_caps = {}
         self.queue = []      # client requests and notifications read while waiting for an answer
+        self.cancelled = set()   # ids of queued client requests the client cancelled meanwhile
         self.buf = b""
         self.eof = False
         self.fd = sys.stdin.fileno()
@@ -159,6 +160,9 @@ class Peer:
                 params_ = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                 if params_.get("requestId") == origin:
                     return CANCELLED
+                rid_ = params_.get("requestId")
+                if isinstance(rid_, (str, int)) and any(q.get("id") == rid_ for q in self.queue):
+                    self.cancelled.add(rid_)   # a call still waiting in the queue: it never runs
                 continue
             if msg.get("method") == "ping" and "id" in msg:
                 self.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
@@ -184,12 +188,16 @@ def run_relevo(args, stdin=b"", timeout=90):
         except OSError:
             pass
         p.communicate()
-        return 1, "Relevo did not finish in time. It may or may not have sent; check with relevo_status later."
+        return 1, ("Relevo did not finish in time, so this send may or may not have gone out. Do not "
+                   "send it again until your user has checked the mailbox repository.")
     out = out.decode("utf-8", "replace")
     if p.returncode != 0:
         lines = err.decode("utf-8", "replace").strip().splitlines()
         out = (out + "\n" + (lines[-1] if lines else "")).strip()
-    return p.returncode, redact(out.strip())
+    out = out.strip()
+    # Message text is returned exactly as verified; only status and errors, which can carry
+    # the mailbox URL, are masked.
+    return p.returncode, (out if p.returncode == 0 and args[:1] == ["inbox"] else redact(out))
 
 
 CREDENTIALS = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@")
@@ -272,6 +280,9 @@ def main():
             continue   # a stray response
         if mid is None:
             continue   # notifications (initialized, cancelled): nothing to do
+        if isinstance(mid, (str, int)) and mid in peer.cancelled:
+            peer.cancelled.discard(mid)
+            continue   # cancelled while it waited behind another call's dialog: never run
         try:
             if method == "initialize":
                 params = msg.get("params") or {}

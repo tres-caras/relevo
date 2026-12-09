@@ -42,8 +42,10 @@ are in `relevo log`).
 **What reaches the model.** Only the client's own fixed messages and verified, framed
 message text. Git and network errors are never passed through (`RELEVO_DEBUG` is dropped
 from the client's environment), and a `user:password@` in the mailbox's URL is masked in
-`relevo_status`. A client that runs too long is stopped with its git and ssh children,
-and the agent is told the send may or may not have gone through.
+`relevo_status`. Message text from `relevo_inbox` is returned exactly as verified. A client that runs
+too long is stopped with its git and ssh children, and the agent is told the send may or
+may not have gone out and not to send it again until the person has looked at the mailbox.
+A queued call that the host cancels while another call's dialog is open never runs.
 
 What MCP can't do: tell the agent that a message arrived. Claude Code's plugin delivers new
 messages when a session starts and on each prompt; through MCP the person asks ("did

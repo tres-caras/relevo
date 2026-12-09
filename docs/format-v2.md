@@ -182,7 +182,7 @@ version, the trust inputs or the revocations change, and it is dropped at expiry
 2. When everyone has updated, the team sets `format: 2` in `.relevo/mailbox` through a
    reviewed pull request. From then on, senders send v2.
 3. **Sender floor.** Each client keeps `sender_format` in its own config. It rises to the
-   highest `format` it has seen, and it never goes down. If the mailbox later says
+   highest `format` it has seen among those it can send, and it never goes down. If the mailbox later says
    `format: 1`, the sender keeps sending v2 and `relevo status` warns. An unknown `format`
    value stops sending, with «update Relevo». This protects senders only. A writer could
    still reset the file to get new unbound messages from clients that never saw `2`.

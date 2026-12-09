@@ -4,6 +4,8 @@ What matters most: nothing is sent unless the person accepts the host's confirma
 (MCP elicitation), and a host without that dialog can't send at all.
 """
 import json
+import os
+import select
 import subprocess
 import sys
 import unittest
@@ -20,7 +22,8 @@ class Client:
 
     def __init__(self, env, elicitation=True, answer=None, answer_ends_call=False):
         self.p = subprocess.Popen([sys.executable, SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, env=env)
+                                  stderr=subprocess.PIPE, env=env, bufsize=0)
+        self.buf = b""
         self.n = 0
         self.answer = answer
         self.answer_ends_call = answer_ends_call
@@ -35,12 +38,27 @@ class Client:
         self.p.stdin.write((json.dumps(obj) + "\n").encode())
         self.p.stdin.flush()
 
+    def readline(self, seconds):
+        """One line from the server, failing the test instead of hanging after `seconds`."""
+        fd = self.p.stdout.fileno()
+        while b"\n" not in self.buf:
+            r, _, _ = select.select([fd], [], [], seconds)
+            if not r:
+                raise AssertionError("the server did not answer within %d s" % seconds)
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                line, self.buf = self.buf, b""
+                return line
+            self.buf += chunk
+        line, _, self.buf = self.buf.partition(b"\n")
+        return line + b"\n"
+
     def call(self, method, params):
         self.n += 1
         rid = self.n
         self.write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         while True:
-            line = self.p.stdout.readline()
+            line = self.readline(60)
             if not line:
                 raise AssertionError("server closed: %s" % self.p.stderr.read().decode())
             msg = json.loads(line)
@@ -251,6 +269,28 @@ class McpServerTest(World2):
                                                 "arguments": {"to": "bob", "level": "notify", "body": "x\n"}}))
         self.assertEqual(c.call("ping", {})["result"], {})
         self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_19_a_call_cancelled_while_it_waits_never_runs(self):
+        def answer(m, rid):
+            if len(c.elicited) > 1:
+                return [{"jsonrpc": "2.0", "id": m["id"], "result": {"action": "accept", "content": {"send": True}}}]
+            return [{"jsonrpc": "2.0", "id": 900, "method": "tools/call",
+                     "params": {"name": "relevo_send", "arguments": {"to": "bob", "level": "notify", "body": "B\n"}}},
+                    {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 900}},
+                    {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}}]
+        c = self.client("alice", answer=answer)
+        out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
+        self.assertIn("did not confirm", out)
+        self.assertEqual(c.call("ping", {})["result"], {})
+        self.assertEqual(len(c.elicited), 1)          # B never asked, so never sent
+        self.assertEqual(self.msg_files("bob"), [])
+
+    def test_mcp_20_inbox_text_is_returned_exactly(self):
+        a = self.client("alice", answer={"action": "accept", "content": {"send": True}})
+        out, err = a.tool("relevo_send", to="bob", level="notify", body="clone ssh://alice@example.test/x.git\n")
+        self.assertFalse(err, out)
+        out, _ = self.client("bob").tool("relevo_inbox")
+        self.assertIn("ssh://alice@example.test/x.git", out)
 
     def test_mcp_18_credentials_in_the_remote_never_reach_the_model(self):
         cfg_path = self.tmp / "bob" / "config.json"

@@ -977,7 +977,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     if not cfg.pinned.is_file():
         res.blocked = "pinned signers file is missing; nothing delivered (run `relevo init` again)"
         return res
-    pinned, _, bad_pin = parse_signers(cfg.pinned.read_text())
+    pinned, _, bad_pin = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace"))
     if bad_pin:
         res.blocked = "pinned signers file has an invalid line; nothing delivered (run `relevo init` again)"
         return res
@@ -1918,15 +1918,18 @@ def build_commit(cfg, tip, files, message):
 
 
 def landed(cfg, tip, files):
-    """True when every one of `files` is already at `tip`, byte for byte: a push whose
-    answer was lost had in fact gone through."""
+    """The commit that added `files` when every one of them is already at `tip`, byte for
+    byte (a push whose answer was lost had in fact gone through); otherwise None."""
     for path, data in files.items():
         out = run_git(["ls-tree", "-z", tip, "--", path], git_dir=cfg.mailbox)
         meta = out.split("\t", 1)[0].split() if out.strip("\0") else []
         want = run_git(["hash-object", "--stdin"], git_dir=cfg.mailbox, input=data).strip()
         if len(meta) != 3 or meta[0] != "100644" or meta[2] != want:
-            return False
-    return bool(files)
+            return None
+    if not files:
+        return None
+    found = run_git(["log", "-1", "--format=%H", tip, "--", sorted(files)[0]], git_dir=cfg.mailbox).strip()
+    return found or tip
 
 
 def publish(cfg, make_files, message, attempts=5):
@@ -1939,8 +1942,9 @@ def publish(cfg, make_files, message, attempts=5):
     for n in range(1, attempts + 1):
         try:
             tip = fetch_tip(cfg, timeout=30)
-            if files is not None and landed(cfg, tip, files):
-                return tip, n - 1
+            done = landed(cfg, tip, files) if files is not None else None
+            if done:
+                return done, n - 1
             files = make_files(tip)
             commit = build_commit(cfg, tip, files, message)
             run_git(["push", "--quiet", "origin", "%s:refs/heads/%s" % (commit, cfg["branch"])],
@@ -1950,7 +1954,16 @@ def publish(cfg, make_files, message, attempts=5):
             last = e
             if n < attempts:
                 time.sleep(random.uniform(0.2, 1.0) * n)
-    raise Fail("could not push after %d attempts: %s" % (attempts, shown(last)))
+    unknown = ""
+    if files is not None:   # the last push may have gone through with its answer lost
+        try:
+            done = landed(cfg, fetch_tip(cfg, timeout=30), files)
+            if done:
+                return done, attempts
+        except (GitError, Fail):
+            unknown = "; Relevo could not check whether the last attempt went through, so look " \
+                      "at the mailbox before sending again"
+    raise Fail("could not push after %d attempts: %s%s" % (attempts, shown(last), unknown))
 
 
 def sending_format(cfg, tip):
@@ -2112,7 +2125,7 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
             _, text, _ = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, cfg.mailbox_pin)
             print("Would send to %s (level %s, format %d), id %s:\n%s" % (r, level, fmt, ids[r], text))
         return 0
-    pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
+    pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
     for r in recipients:
         if r not in set(p for p, _, _ in pinned):
             eprint("warning: %s is not in your pinned signers; they may not be able to answer or be on the team" % r)
@@ -2268,7 +2281,7 @@ def cmd_init(args):
 
 
 def mailbox_state(cfg, tip):
-    pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
+    pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
     current, conflicts, invalid = parse_signers(read_blob(cfg.mailbox, tip, ALLOWED_PATH) or "")
     return pinned, current, conflicts, invalid
 
@@ -2351,7 +2364,7 @@ def cmd_revoke(args):
         keys = [public_key_of(args.key)]
         label = "key from %s" % args.key
     else:
-        pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
+        pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
         keys = [(t, b) for p, t, b in pinned if p == args.principal]
         label = args.principal
         if not keys:
@@ -2480,7 +2493,7 @@ def cmd_status(args):
     pin = cfg.mailbox_pin
     print("mailbox id: %s" % (pin or ("MALFORMED PIN: no format 2 message is delivered" if cfg.get("mailbox_id")
                                      else "not pinned (format 2 messages are not checked)")))
-    pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
+    pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
     print("pinned signers (%d):" % len(pinned))
     for e in pinned:
         print("  " + describe(e))
