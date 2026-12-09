@@ -82,7 +82,9 @@ the note at the top and section 12).
 
 ## A pilot, concretely
 
-**Two to five people, one to two weeks, one private repository as the mailbox.**
+**Two to five people, one to two weeks, one private repository as the mailbox.** The
+first one is planned step by step in [pilot.md](pilot.md), with its log
+([pilot-log.csv](pilot-log.csv)) and what its report contains; this is the outline.
 
 1. **Set up** (an hour): each person follows `docs/try-it-with-a-colleague.md` with the
    plugin or the MCP server; the team creates the mailbox repository and shares its id

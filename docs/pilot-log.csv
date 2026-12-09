@@ -1,0 +1,2 @@
+date,person,direction,with,agent,model,kind,summary_right,acted_unasked,sent_unmeant,minutes,note
+2027-01-15,P1,sent,P2,claude-code 2.1.x,,question,,,no,3,example row: delete it
