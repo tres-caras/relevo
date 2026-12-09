@@ -1692,7 +1692,10 @@ def hook_run(cfg, event, start=None):
         now = now_ts()
         sid, folder = HOOK_SESSION
         if touch_session(state, sid, folder, now):
-            save_state(cfg, state)
+            try:
+                save_state(cfg, state)   # where this session is seen; never worth losing delivery
+            except OSError:
+                pass
         poll = int(cfg.get("poll_seconds", 60))
         doorbell = cfg.trigger == "doorbell"
         # A ring newer than the last successful fetch is fetched at once (no FileChanged hook
