@@ -9,6 +9,13 @@ vectors.
 
 The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
+**Two layers.** Sections 3 to 5 are a *transport*: a git mailbox, a signed message, and how
+a client checks it. Sections 6 to 8 are a *receiving profile*: what reaches the model, as
+data and only after the sender was verified outside the model; what the agent must not do
+with it; and that every send is the person's decision. The profile doesn't depend on git or
+SSH. It applies to any channel that brings one person's text to another person's agent,
+and it is the part a vendor can adopt first (section 12).
+
 ## Contents
 
 1. Why a protocol
@@ -22,6 +29,7 @@ The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 9. Conformance
 10. What this protocol cannot do alone, and what agent vendors could add
 11. Relation to the other documents
+12. Relation to MCP and A2A
 
 ## 1. Why a protocol
 
@@ -367,8 +375,8 @@ a client outside the agent hits limits that only the agent vendor can remove:
 1. **Data and instructions share one channel.** The client can only *say* that a message
    is data; the model reads it in the same context as everything else. An agent that
    carried third-party content in a separate, typed channel, that the model is trained to
-   treat as untrusted, would make section 7 far stronger. This is the main thing to ask
-   for.
+   treat as untrusted, would make section 7 far stronger. It is the strongest change, and
+   the slowest: it needs training.
 2. **Consent to send.** A client asks through whatever the host offers (a permission
    prompt). A native "send to another person" action with its own confirmation, that no
    allow rule can pre-approve, would close the gap.
@@ -385,6 +393,11 @@ a client outside the agent hits limits that only the agent vendor can remove:
    session. A host that exposed "these sessions are open" and "deliver this to that
    session" would let a reply reach the session that asked at once ([sessions.md](sessions.md)).
 
+**Where to start.** Item 2 is the cheapest, and it closes the most direct risk: an agent
+talked into sending. A host that offers a send confirmation no allow rule can pre-approve,
+and shows which verified person a message comes from, is enough for a pilot; item 1 is the
+change for the long run.
+
 None of this needs the vendor to run a server: the mailbox can stay a repository the team
 already has.
 
@@ -392,9 +405,34 @@ already has.
 
 - `design.md` describes format 1 and the Claude Code plugin's original rules.
 - `format-v2.md` is the full design of format 2, with its review history, the doorbell and
-  the wake proposal. This document restates the parts any implementation needs, so it can
-  be implemented without reading the others. Where they differ, `format-v2.md` describes
+  the wake proposal. It is a record of how the format was decided, not something to read
+  before implementing: this document restates the parts any implementation needs, so it
+  can be implemented without reading the others. Where they differ, `format-v2.md` describes
   the reference client and this document describes the protocol.
 - `encryption.md` is a proposal for encrypted messages; it is not part of version 1.
 - `sessions.md` describes how the reference clients send a reply back to the session that
   asked (the `re` header and local routing).
+
+## 12. Relation to MCP and A2A
+
+Relevo is not a replacement for either, and it is not written as an extension of either.
+
+- **MCP** connects an agent to tools and data. Relevo uses it as one way into a host: the
+  server in `mcp/` gives any MCP agent the reader (sections 3 to 6) and the sender (section
+  8), and it relies on MCP elicitation to put each send to the person. Section 7 is still
+  the host's: MCP has no standard way to mark a tool result as text written by another
+  person.
+- **A2A** (version 1.0, under the Linux Foundation) connects agents that run as services:
+  an A2A server exposes an endpoint, describes itself in an Agent Card, and exchanges
+  messages and tasks over HTTP; the server authenticates each caller with the web schemes
+  its Agent Card declares (OAuth, OpenID Connect, API keys, mutual TLS). Relevo connects
+  the agents of two people, none of which runs a server; messages wait in a repository;
+  each one is signed by a person's key and checked by the receiver against keys the
+  receiver chose; and a message never starts work (there is no `act` level).
+
+The receiving profile (sections 6 to 8) is the part that carries over. A coding agent that
+receives text from another person through A2A, MCP or anything else meets the same
+questions as section 1, and the same answers apply: verify the sender outside the model,
+show the text as data, let it grant nothing, and leave every send to the person. A profile
+of Relevo over A2A could be written if a vendor or a partner wants one; this version does
+not define it.

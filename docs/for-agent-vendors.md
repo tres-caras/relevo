@@ -48,7 +48,9 @@ so it does not depend on any one agent.
   sides. This is the main gap.
 - **An independent security review by a person.** The design and the code were reviewed by
   agents (Codex), several rounds; no human has audited it.
-- **Other platforms.** It was built and tested on macOS.
+- **Other platforms.** The suite and both conformance readers run on every push on Linux
+  (Ubuntu, Python 3.9 and 3.14) and macOS (`.github/workflows/tests.yml`), but it has only
+  been used on macOS.
 - **Model behavior in general.** The agent checks are single runs of a few scenarios with
   two models. Both passed. That shows those runs, not a property of the models.
 
@@ -65,8 +67,15 @@ Section 10 of the protocol lists them. In short:
 4. **Identity bound to accounts people already have**, as long as each receiver still
    decides whom it trusts.
 
+**Where to start: item 2**, with the sender's verified name shown next to the message. It
+is the cheapest, it closes the most direct risk (an agent talked into sending), and it is
+enough for a pilot. Item 1 is the change for the long run.
+
 A vendor that implements sections 3 to 6 natively still interoperates with everyone using
-Relevo on another agent, because the wire format is a file and an SSH signature.
+Relevo on another agent, because the wire format is a file and an SSH signature. And
+sections 6 to 8, the receiving profile, don't need the mailbox at all: they apply to text
+from another person that reaches an agent by any channel, A2A and MCP included (protocol,
+section 12).
 
 ## A pilot, concretely
 
