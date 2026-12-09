@@ -10,14 +10,15 @@ vectors.
 The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 **Two layers.** Sections 3 to 5 are a *transport*: a git mailbox, a signed message, and how
-a client checks it. Sections 6 and 7, and the first rule of section 8, are a *receiving
-profile*: only a message that passed those checks reaches the model, framed as data; the
-agent does not act on it; and the person decides each send, seeing the recipient, the level
-and the exact text. The profile relies on what section 5 establishes, not on how: over
-another channel it needs equivalent checks, made outside the model, of who wrote the text,
-that it is for this reader and this context, that it is still valid, and that it was not
-seen before. With those, it applies to any channel that brings one person's text to
-another person's agent (section 12).
+a client checks it. Under them is a *receiving profile*, which sections 6 and 7 and the
+first rule of section 8 state for this transport: only text whose author, recipient and
+context, validity and novelty were checked outside the model reaches the model; it is
+framed as data and says who verifiably wrote it; the agent does not act on it; and the
+person decides each send, seeing the recipient, the level and the exact text. Sections 6
+and 7 name this transport's means (a signer fingerprint, the checks of section 5). Over
+another channel the same rules hold with that channel's equivalent checks, made outside the
+model: who wrote the text, that it is for this reader and this context, that it is still
+valid, and that it was not seen before (section 12).
 
 ## Contents
 
@@ -390,7 +391,7 @@ a client outside the agent hits limits that only the agent vendor can remove:
 4. **Identity.** Here keys are SSH keys the team manages. A vendor could bind them to the
    accounts people already have, as long as the receiver still decides whom it trusts.
 5. **Interoperability.** A vendor that implements sections 3 to 6 natively can still
-   exchange messages with people on other agents. That is the point of writing it down.
+   read messages from people on other agents, and with section 8 send to them. That is the point of writing it down.
 6. **Sessions.** A person often has several sessions open. A client can only guess which
    one is still alive (from when its hooks last ran) and can't put a message into another
    session. A host that exposed "these sessions are open" and "deliver this to that
@@ -424,8 +425,9 @@ Relevo is not a replacement for either, and it is not written as an extension of
 
 - **MCP** connects an agent to tools and data. Relevo uses it as one way into a host: the
   server in `mcp/` gives a host that runs local (stdio) MCP servers the reader (sections 3
-  to 6); sending also needs the host to support elicitation, which shows the person the
-  exact message for each send, and without it the server refuses to send. Section 7 is
+  to 6); sending also needs the host to support elicitation: the server puts the
+  recipient, the level and the exact text in the request, the host must show them to the
+  person before taking an approval, and without elicitation the server refuses to send. Section 7 is
   still the host's: MCP has no standard way to mark a tool result as text written by
   another person.
 - **A2A** (version 1.0, under the Linux Foundation) connects agents that run as services:
@@ -441,7 +443,8 @@ Relevo is not a replacement for either, and it is not written as an extension of
 The receiving profile (the note at the top) is the part that carries over. A coding agent
 that receives text from another person through A2A, MCP or anything else meets the same
 questions as section 1, and the same answers apply: check outside the model who wrote it,
-for whom, until when and whether it was seen before; show the text as data; let it grant
-nothing; and leave every send to the person, who sees exactly what goes out. A profile
+for whom and in which context, until when, and whether it was seen before; show the text
+as data; let it grant nothing; and leave every send to the person, who sees exactly what
+goes out. A profile
 of Relevo over A2A could be written if a vendor or a partner wants one; this version does
 not define it.

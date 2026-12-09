@@ -77,8 +77,8 @@ Relevo on another agent, because the wire format is a file and an SSH signature;
 section 8 too. And the receiving profile (what reaches the model, what the agent must not
 do, the person's decision on each send) carries over to text from another person that
 reaches an agent by any channel, A2A and MCP included, given equivalent checks of who wrote
-it, for whom, until when and whether it was seen before (protocol, the note at the top and
-section 12).
+it, for whom and in which context, until when, and whether it was seen before (protocol,
+the note at the top and section 12).
 
 ## A pilot, concretely
 
