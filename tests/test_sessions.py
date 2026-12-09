@@ -1,0 +1,380 @@
+"""Replies go back to the session that asked (docs/sessions.md).
+
+Alice works in two Claude Code sessions, S1 (folder `billing`) and S2 (folder `web`). She
+asks Bob something from S1; Bob answers with `--re`. The answer shows in S1, not in S2,
+while S1 may still be open; elsewhere the person is told where it waits.
+"""
+import json
+import os
+import re
+import subprocess
+import unittest
+
+from test_relevo import CLI
+from v2world import MAILBOX_ID, World2, message2
+
+
+def hook_input(event, sid, cwd):
+    d = {"hook_event_name": event, "session_id": sid, "cwd": cwd}
+    if event == "SessionStart":
+        d["source"] = "startup"
+    if event == "UserPromptSubmit":
+        d["prompt"] = "hi"
+    return json.dumps(d)
+
+
+class Sessions(World2):
+    MAILBOX_FILE = ("relevo-mailbox: 2\nid: %s\nformat: 2\n" % MAILBOX_ID).encode()
+
+    def setUp(self):
+        super().setUp()
+        cfg = self.tmp / "alice" / "config.json"   # every prompt fetches: no 60 s throttle in a test
+        d = json.loads(cfg.read_text())
+        d["poll_seconds"] = 0
+        cfg.write_text(json.dumps(d))
+
+    def run_in(self, person, args, sid=None, cwd=None, input=b"", extra=None):
+        env = self.env(person)
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env.pop("RELEVO_SESSION", None)
+        if sid:
+            env["CLAUDE_CODE_SESSION_ID"] = sid
+        env.update(extra or {})
+        folder = self.tmp / (cwd or "plain")
+        folder.mkdir(exist_ok=True)
+        p = subprocess.run([CLI] + list(args), input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env, cwd=str(folder))
+        return p.returncode, p.stdout.decode(), p.stderr.decode()
+
+    def hook_in(self, person, sid, cwd, event="SessionStart"):
+        rc, out, err = self.run_in(person, ["hook"], input=hook_input(event, sid, str(self.tmp / cwd)).encode())
+        self.assertEqual(rc, 0, err)
+        return json.loads(out) if out.strip() else None
+
+    def sent_id(self, out):
+        return re.search(r"sent (\S+)", out).group(1)
+
+    def ask_and_answer(self, answer="the answer is 42\n"):
+        """alice (session S1, folder billing) asks bob; bob answers with --re."""
+        self.hook_in("alice", "S1", "billing")
+        self.hook_in("alice", "S2", "web")
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1", cwd="billing",
+                                   input=b"what is the answer?\n")
+        self.assertEqual(rc, 0, err)
+        asked = self.sent_id(out)
+        self.assertIn("what is the answer?", self.context(self.hook("bob")))
+        rc, out, err = self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", asked],
+                                   input=answer.encode())
+        self.assertEqual(rc, 0, err)
+        return asked, self.sent_id(out)
+
+    def test_s01_the_reply_waits_for_the_session_that_asked(self):
+        asked, reply = self.ask_and_answer()
+        other = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        self.assertNotIn("the answer is 42", json.dumps(other))
+        self.assertIn("marked as an answer to something sent from another session (folder billing), waiting there",
+                      other["systemMessage"])
+        again = self.hook_in("alice", "S2", "web", "UserPromptSubmit")    # told once, not on every prompt
+        self.assertNotIn("waiting there", json.dumps(again))
+        mine = self.hook_in("alice", "S1", "billing", "UserPromptSubmit")
+        ctx = self.context(mine)
+        self.assertIn("the answer is 42", ctx)
+        self.assertIn('re="%s"' % asked, ctx)
+        self.assertIn("(bob says this answers your message %s, which you sent from this session.)" % asked, ctx)
+        self.assertIn("marked as a reply to what this session sent", mine["systemMessage"])
+        self.assertNotIn("the answer is 42", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+
+    def test_s02_once_that_session_ends_any_session_shows_it(self):
+        asked, reply = self.ask_and_answer()
+        self.assertNotIn("the answer is 42", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+        self.hook_in("alice", "S1", "billing", "SessionEnd")
+        ctx = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertIn("the answer is 42", ctx)
+        self.assertIn("sent from another session, in the folder billing", ctx)
+
+    def test_s03_the_hold_ends_after_a_while(self):
+        asked, reply = self.ask_and_answer()
+        self.assertNotIn("the answer is 42", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+        st = self.tmp / "alice" / "state.json"
+        state = json.loads(st.read_text())
+        for k in state["routing"]:
+            state["routing"][k] -= 1801            # it has waited longer than HOLD_MAX
+        st.write_text(json.dumps(state))
+        self.assertIn("the answer is 42", self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+
+    def test_s04_a_stale_session_does_not_hold(self):
+        asked, reply = self.ask_and_answer()
+        sent = self.tmp / "alice" / "sent.json"
+        d = json.loads(sent.read_text())
+        d[asked]["at"] -= 7201
+        sent.write_text(json.dumps(d))
+        st = self.tmp / "alice" / "state.json"
+        state = json.loads(st.read_text())
+        state["sessions"]["S1"]["at"] -= 7201       # S1 not seen for more than SESSION_FRESH
+        st.write_text(json.dumps(state))
+        self.assertIn("the answer is 42", self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+
+    def test_s05_inbox_shows_everything_with_where_it_belongs(self):
+        asked, reply = self.ask_and_answer()
+        rc, out, err = self.run_in("alice", ["inbox"], sid="S2", cwd="web")
+        self.assertIn("the answer is 42", out)
+        self.assertIn("sent from another session, in the folder billing", out)
+        rc, out, err = self.run_in("alice", ["inbox", "--json"], sid="S2", cwd="web")
+        self.assertEqual(json.loads(out)["messages"], [])   # read once, by the person
+
+    def test_s06_messages_without_re_go_anywhere_as_before(self):
+        self.hook_in("alice", "S1", "billing")
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1", cwd="billing",
+                                   input=b"q\n")
+        self.hook("bob")
+        rc, out, err = self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"no re here\n")
+        self.assertIn("no re here", self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+
+    def test_s07_re_only_counts_for_a_reply_from_the_person_asked(self):
+        # alice asked bob; carol answers pointing at that id: shown anywhere, no note
+        self.hook_in("alice", "S1", "billing")
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1", cwd="billing",
+                                   input=b"for bob\n")
+        asked = self.sent_id(out)
+        rc, out, err = self.run_in("carol", ["send", "--to", "alice", "--level", "notify", "--re", asked],
+                                   input=b"carol butts in\n")
+        self.assertEqual(rc, 0, err)
+        ctx = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertIn("carol butts in", ctx)
+        self.assertNotIn("says this answers", ctx)
+
+    def test_s08_the_mcp_session_id_counts_too(self):
+        self.hook_in("alice", "S2", "web")
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], cwd="billing",
+                                   input=b"from codex\n", extra={"RELEVO_SESSION": "mcp-abc123"})
+        asked = self.sent_id(out)
+        self.assertEqual(json.loads((self.tmp / "alice" / "sent.json").read_text())[asked]["session"], "mcp-abc123")
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", asked], input=b"to codex\n")
+        self.assertNotIn("to codex", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+        rc, out, err = self.run_in("alice", ["inbox"], cwd="billing", extra={"RELEVO_SESSION": "mcp-abc123"})
+        self.assertIn("to codex", out)
+        self.assertIn("sent from this session", out)
+
+    def test_s09_bad_re_is_refused_and_format_1_drops_it(self):
+        rc, out, err = self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", "../x"], input=b"x\n")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--re must be", err)
+
+    def test_s10_a_terminal_send_is_not_held(self):
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], input=b"from a terminal\n")
+        asked = self.sent_id(out)
+        self.assertIsNone(json.loads((self.tmp / "alice" / "sent.json").read_text())[asked]["session"])
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", asked], input=b"back to you\n")
+        ctx = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertIn("back to you", ctx)
+        self.assertIn("sent from a terminal, in the folder plain", ctx)
+
+
+    # ---- after the review of 0.5 (docs/sessions.md)
+
+    def test_s13_a_reply_that_would_expire_while_waiting_is_not_held(self):
+        from datetime import datetime, timedelta, timezone
+        self.hook_in("alice", "S1", "billing")
+        self.hook_in("alice", "S2", "web")
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1", cwd="billing",
+                                   input=b"quick?\n")
+        asked = self.sent_id(out)
+        self.put2("bob", "alice", "bob", body="short-lived answer\n", extra_head="re: %s\n" % asked,
+                  expires=datetime.now(timezone.utc) + timedelta(minutes=20))
+        self.assertIn("short-lived answer", self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+
+    def test_s14_replies_held_for_others_do_not_crowd_out_the_one_for_this_session(self):
+        self.hook_in("alice", "S1", "billing")
+        self.hook_in("alice", "S2", "web")
+        for i in range(6):   # six questions from S1, answered: all held for S1
+            rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1",
+                                       cwd="billing", input=b"q%d\n" % i)
+            self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", self.sent_id(out)],
+                        input=b"for S1 number %d\n" % i)
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S2", cwd="web",
+                                   input=b"from web\n")
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", self.sent_id(out)],
+                    input=b"for S2\n")
+        got = ""
+        for _ in range(3):
+            got += json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertIn("for S2", got)
+        self.assertNotIn("for S1 number", got)
+        state = json.loads((self.tmp / "alice" / "state.json").read_text())
+        self.assertEqual(state.get("for_inbox"), [])   # nothing pushed aside for /relevo:inbox
+        got = ""
+        for _ in range(3):
+            got += json.dumps(self.hook_in("alice", "S1", "billing", "UserPromptSubmit"))
+        self.assertEqual(sorted(set(re.findall(r"for S1 number \d", got))),
+                         ["for S1 number %d" % i for i in range(6)])
+
+    def test_s15_the_session_that_asked_gets_it_inside_the_poll_window(self):
+        cfg = self.tmp / "alice" / "config.json"
+        d = json.loads(cfg.read_text())
+        d["poll_seconds"] = 3600
+        cfg.write_text(json.dumps(d))
+        asked, reply = self.ask_and_answer()
+        st = self.tmp / "alice" / "state.json"
+        state = json.loads(st.read_text())
+        state["last_attempt"] = 0    # S2's prompt fetches; S1's next prompt is inside the window
+        st.write_text(json.dumps(state))
+        other = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        self.assertNotIn("the answer is 42", json.dumps(other))
+        self.assertIn("waiting there", other["systemMessage"])   # it did fetch, and held it
+        self.assertIn("the answer is 42", self.context(self.hook_in("alice", "S1", "billing", "UserPromptSubmit")))
+
+    def test_s16_notice_delivery_holds_the_same_way(self):
+        cfg = self.tmp / "alice" / "config.json"
+        d = json.loads(cfg.read_text())
+        d["delivery"] = "notice"
+        cfg.write_text(json.dumps(d))
+        asked, reply = self.ask_and_answer()
+        other = json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertNotIn(reply, other)
+        self.assertIn("waiting there", other)
+        mine = self.context(self.hook_in("alice", "S1", "billing", "UserPromptSubmit"))
+        self.assertIn('id="%s"' % reply, mine)
+        self.assertNotIn("the answer is 42", mine)   # notice: the text waits for /relevo:inbox
+
+    def test_s17_a_damaged_sent_record_never_stops_delivery(self):
+        asked, reply = self.ask_and_answer()
+        sent = self.tmp / "alice" / "sent.json"
+        d = json.loads(sent.read_text())
+        d[asked]["at"] = "yesterday"
+        sent.write_text(json.dumps(d))
+        self.assertIn("the answer is 42", self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+        rc, out, err = self.run_in("alice", ["inbox"], sid="S2", cwd="web")
+        self.assertEqual(rc, 0, err)
+
+    def test_s18_session_end_waits_briefly_for_the_lock(self):
+        import fcntl
+        import threading
+        asked, reply = self.ask_and_answer()
+        fh = open(str(self.tmp / "alice" / "state.lock"), "a")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        threading.Timer(1.0, fh.close).start()   # another hook, done in a second
+        self.hook_in("alice", "S1", "billing", "SessionEnd")
+        state = json.loads((self.tmp / "alice" / "state.json").read_text())
+        self.assertTrue(state["sessions"]["S1"].get("ended"))
+
+    def test_s19_two_long_replies_stay_within_the_context_limit(self):
+        self.hook_in("alice", "S1", "billing")
+        ids = []
+        for body in (b"A" * 7000 + b"\n", b"B" * 399 + b"\n"):   # an estimate of 8000 exactly
+            rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1",
+                                       cwd="billing", input=b"q\n")
+            self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", self.sent_id(out)], input=body)
+        first = self.context(self.hook_in("alice", "S1", "billing", "UserPromptSubmit"))
+        second = self.context(self.hook_in("alice", "S1", "billing", "UserPromptSubmit"))
+        for ctx in (first, second):   # never both at once; one long block alone may pass by its notes
+            self.assertEqual(("AAAA" in ctx) + ("BBBB" in ctx), 1, ctx[:200])
+            self.assertLessEqual(len(ctx), 8000 if "BBBB" in ctx else 8300)
+
+    def test_s20_the_hold_is_not_restarted_and_the_person_is_told_once(self):
+        asked, reply = self.ask_and_answer()
+        self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        st = self.tmp / "alice" / "state.json"
+        state = json.loads(st.read_text())
+        first = dict(state["routing"])
+        self.assertEqual(state["routing_told"], sorted(first))
+        state["backlog"] = False
+        state["last_attempt"] = 0
+        st.write_text(json.dumps(state))
+        later = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        state = json.loads(st.read_text())
+        self.assertEqual(state["routing"], first)       # same start: the 30 minutes don't begin again
+        self.assertNotIn("waiting there", json.dumps(later))
+        self.assertEqual(state["routing_told"], sorted(first))   # still known as told while it waits
+        self.assertNotIn("waiting there", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+
+    def test_s21_over_the_cap_open_sessions_go_before_end_markers(self):
+        from test_relevo import load_module
+        mod = load_module()
+        state = {}
+        mod.touch_session(state, "S1", "billing", 1000, ended=True)
+        for i in range(mod.SESSIONS_CAP + 5):
+            mod.touch_session(state, "open%d" % i, "web", 2000 + i)
+        self.assertEqual(len(state["sessions"]), mod.SESSIONS_CAP)
+        self.assertTrue(state["sessions"]["S1"]["ended"])
+
+    def test_s22_a_failed_send_leaves_no_record(self):
+        hook = self.remote / "hooks" / "pre-receive"   # the mailbox refuses every push
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1", cwd="billing",
+                                   input=b"lost\n")
+        self.assertNotEqual(rc, 0)
+        sent = self.tmp / "alice" / "sent.json"
+        self.assertEqual(json.loads(sent.read_text()) if sent.exists() else {}, {})
+
+    def test_s24_a_push_whose_outcome_is_unknown_keeps_its_record(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from test_relevo import load_module
+        mod = load_module()
+        env = self.env("alice")
+        env["CLAUDE_CODE_SESSION_ID"] = "S1"
+        err = mod.Fail("could not push; Relevo could not check whether the last attempt went through")
+        err.outcome_unknown = True
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(mod, "publish", side_effect=err), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(mod.Fail):
+                mod.send_message(mod.Cfg().load(), "bob", "notify", b"maybe sent\n")
+        records = json.loads((self.tmp / "alice" / "sent.json").read_text())
+        self.assertEqual([v["session"] for v in records.values()], ["S1"])   # a reply may still come
+
+    def test_s25_old_session_entries_are_dropped(self):
+        from test_relevo import load_module
+        mod = load_module()
+        state = {}
+        mod.touch_session(state, "old", "billing", 1000, ended=True)
+        mod.touch_session(state, "new", "web", 1000 + mod.SESSION_FRESH)
+        self.assertEqual(sorted(state["sessions"]), ["new"])
+
+    def test_s23_a_hold_for_a_message_gone_from_the_mailbox_is_forgotten(self):
+        self.hook_in("alice", "S1", "billing")
+        st = self.tmp / "alice" / "state.json"
+        state = json.loads(st.read_text())
+        state["routing"] = {"m2:20261209T000000Z-0000000000000000": int(state["sessions"]["S1"]["at"])}
+        state["routing_told"] = ["m2:20261209T000000Z-0000000000000000"]
+        st.write_text(json.dumps(state))
+        self.hook_in("alice", "S1", "billing", "UserPromptSubmit")
+        state = json.loads(st.read_text())
+        self.assertEqual(state["routing"], {})
+        self.assertEqual(state["routing_told"], [])
+
+
+class SessionsFormat1(World2):
+    def test_s11_format_1_sends_without_re(self):
+        p = subprocess.run([CLI, "send", "--to", "alice", "--level", "notify", "--re",
+                            "20261209T161523Z-0ef6662afa9bf756"], input=b"x\n", stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=self.env("bob"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"format 1 can't say which message this answers", p.stderr)
+        sent = re.search(rb"sent (\S+)", p.stdout).group(1).decode()
+        files = self.git(self.remote, "ls-tree", "-r", "--name-only", "main")
+        path = [f for f in files.split() if sent in f][0]
+        self.assertNotIn("re:", self.git(self.remote, "show", "main:" + path))   # on the wire, too
+
+
+class ReParsing(World2):
+    MAILBOX_FILE = ("relevo-mailbox: 2\nid: %s\nformat: 2\n" % MAILBOX_ID).encode()
+
+    def test_s12_the_re_line_is_strict(self):
+        good = "20261209T161523Z-0ef6662afa9bf756"
+        ok = self.put2("alice", "bob", "alice", body="fine\n", extra_head="re: %s\n" % good)
+        bad1 = self.put2("alice", "bob", "alice", body="bad1\n", extra_head="re: nope\n")
+        bad2 = self.put2("alice", "bob", "alice", body="bad2\n", extra_head="re: %s\nre: %s\n" % (good, good))
+        ctx = self.context(self.hook("bob"))
+        self.assertIn("fine", ctx)
+        self.assertIn('re="%s"' % good, ctx)
+        self.assertNotIn("bad1", ctx)
+        self.assertNotIn("bad2", ctx)
+        log = self.log("bob")
+        self.assertIn("%s (v2)" % ok, log)
+        self.assertEqual(log.count("unknown or misplaced header line"), 2, log)
+
+
+if __name__ == "__main__":
+    unittest.main()

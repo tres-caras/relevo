@@ -108,6 +108,12 @@ different envelope uses a new top folder (`msg3/`), which older clients don't re
 `---`, then the body. The key set is closed: an unknown key makes the message invalid.
 Values, sizes, times and body cleaning are as in v1.
 
+Since 0.5 one more line is allowed, at most once, between `level` and `---`: `re: <id>`,
+the id of the message this one answers, matching the `id` pattern. Readers before 0.5
+reject a message that has it. It is the sender's claim and grants nothing; clients use it
+only to decide which session shows a reply first ([sessions.md](sessions.md),
+[protocol.md](protocol.md), section 4).
+
 **Signature.** `ssh-keygen -Y sign -n relevo-msg` over the exact bytes of the `.md` file.
 The namespace is fixed forever; the version lives inside the signed bytes.
 

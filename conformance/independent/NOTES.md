@@ -67,3 +67,20 @@ Runner final line: `53/53 vectors passed`
   the exact timestamp for version 2, and vector 49 verifies expiry for a newer version.
 - The expiry order is clear. The earlier questions about UTF-8 in a newer version's
   suffix (§§4, 5.2, 5.6) and revocation-list decoding (§3.3) remain open.
+
+## Round 5
+
+Runner final line: `57/57 vectors passed`
+
+- Sections 4 and 5.7 allow one optional `re: <id>` line after `level` and before
+  `---`. The reader uses the existing ID regex and returns `bad-header` for a
+  malformed, duplicate, or misplaced reply header. The body starts after the separator
+  in either form. Signature verification still covers the original bytes (§5.3).
+- Section 4 and `docs/sessions.md` make this a syntax check. Section 6.3 includes
+  `re` in model-facing metadata, and §7 permits routing when local send history
+  identifies the verified sender as the original recipient. The snapshot answer
+  contains the outcome, reason, and accepted body.
+- The ID grammar gives a regex and describes a UTC time in parentheses (§4).
+  The reader applies the regex to `re` just as it does to `id`. The text gives
+  no separate calendar or chronology check for the reply target. The conformance
+  README's `bad-header` description still omits the optional line.

@@ -248,12 +248,20 @@ function checkNewerVersion(envelope, now) {
 function parseVersionTwo(lines) {
   const created = utcMillis(field(lines[6], 'created'));
   if (!Number.isFinite(created) || !lines[7]?.startsWith('level: ') ||
-      lines[7].includes('\r') || lines[8] !== '---') {
+      lines[7].includes('\r')) {
     return rejected('bad-header');
   }
+
+  let separatorIndex = 8;
+  if (lines[8]?.startsWith('re: ')) {
+    if (!MESSAGE_ID.test(field(lines[8], 're'))) return rejected('bad-header');
+    separatorIndex += 1;
+  }
+  if (lines[separatorIndex] !== '---') return rejected('bad-header');
+
   const level = field(lines[7], 'level');
   if (level !== 'notify' && level !== 'suggest') return rejected('bad-level');
-  return { created, body: lines.slice(9).join('\n') };
+  return { created, body: lines.slice(separatorIndex + 1).join('\n') };
 }
 
 // Section 5.8: validate creation skew and lifetime before checking expiry.

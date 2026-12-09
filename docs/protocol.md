@@ -164,8 +164,15 @@ Body text, UTF-8.
   - `from`, `to`: the principal regex.
   - `id`: `^\d{8}T\d{6}Z-[0-9a-f]{16}$` (UTC time, then 16 random hex).
   - `expires`, `created`: `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`, a valid UTC time.
-- **Version 2** continues with exactly `created: <time>`, `level: <level>`, `---`, then the
-  body (everything after that line, possibly empty). No other key is allowed.
+- **Version 2** continues with exactly `created: <time>`, `level: <level>`, optionally
+  `re: <id>`, then `---` and the body (everything after that line, possibly empty). No
+  other key is allowed, and none twice.
+  - `re` (since 0.5): the id of the message this one answers, matching the `id` pattern
+    (the pattern only: its date is not checked, and it need not name a message the reader has). It is
+    signed like the rest, but it is the sender's claim about a conversation and nothing
+    more: it never makes a message more trusted and grants nothing. A client MAY use it to
+    decide which of its person's sessions shows the message first (section 7,
+    [sessions.md](sessions.md)). Readers older than 0.5 reject a message that has it.
 - **Levels.** `notify` (for information) and `suggest` (the sender proposes something the
   receiver's person may want to do). There is no level that asks the receiving agent to
   act, and a client MUST reject any other value. A future version MUST NOT add one.
@@ -246,14 +253,18 @@ When the client hands accepted messages to a model, it MUST:
 2. **Wrap each body in a delimiter the body can't close**: a tag with a random suffix of at
    least 48 bits, drawn after the bodies are known and not contained in any of them.
 3. **Put the verified facts in the delimiter**, not in the body: `from` (the verified
-   principal), `to`, `level`, `id`, `created`, `expires`, and the signer's fingerprint.
+   principal), `to`, `level`, `id`, `created`, `expires`, the signer's fingerprint, and
+   `re` when there is one. A note in the client's own words MAY follow the delimiter, such
+   as which of the person's own messages this one answers and where that was sent from.
 4. **Clean the body**: remove C0 controls except newline and tab, DEL, C1 controls, bidi
    controls (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069), zero-width characters
    (U+200B–U+200D, U+2060, U+FEFF), U+2028, U+2029 and Unicode tag characters
    (U+E0000–U+E007F).
 5. **Bound the amount**: at most 5 messages and 8000 characters at a time in anything the
-   model receives without its person asking (a hook, a background check), and at most 7000
-   characters per body (longer ones are cut, with a line saying so). The rest wait, and
+   model receives without its person asking (a hook, a background check), counted as
+   rendered (the client's own text, delimiters and notes included), and at most 7000
+   characters per body (longer ones are cut, with a line saying so). A single message is
+   always shown whole, even when its delimiter and notes take it a little past 8000. The rest wait, and
    the person and the model are told how many.
 6. **Leave reading to the person.** A message counts as read only once its text was
    written out where the person can see it. Fetching in the background MUST NOT mark
@@ -284,6 +295,8 @@ An agent that receives a Relevo message:
   the clients now ask the person before reading.)
 - SHOULD quote the sender's principal as given by the client's delimiter, never as written
   inside the body.
+- When its person answers a message, SHOULD send the answer with `re` set to that
+  message's id, taken from the delimiter.
 
 An agent host (the program around the model) that integrates Relevo:
 
@@ -292,6 +305,12 @@ An agent host (the program around the model) that integrates Relevo:
   confirmation the model can't give on the person's behalf (section 8).
 - SHOULD keep pinning, trusting and revoking keys in steps the model can't run at all
   (the reference clients require a terminal).
+- MAY route a reply (a message whose `re` names a message its person sent) to the session
+  it was sent from, showing it there first and only telling the person about it elsewhere,
+  for a bounded time. It MUST still let the person read it from any session, MUST only do
+  this for a reply from the person the original message went to, MUST NOT hold a message
+  so long that it could expire unseen, and MUST present the link as the sender's claim
+  ("bob says this answers…"), never as a fact the client checked.
 
 ## 8. Sending
 
@@ -359,6 +378,10 @@ a client outside the agent hits limits that only the agent vendor can remove:
    accounts people already have, as long as the receiver still decides whom it trusts.
 5. **Interoperability.** A vendor that implements sections 3 to 6 natively can still
    exchange messages with people on other agents. That is the point of writing it down.
+6. **Sessions.** A person often has several sessions open. A client can only guess which
+   one is still alive (from when its hooks last ran) and can't put a message into another
+   session. A host that exposed "these sessions are open" and "deliver this to that
+   session" would let a reply reach the session that asked at once ([sessions.md](sessions.md)).
 
 None of this needs the vendor to run a server: the mailbox can stay a repository the team
 already has.
@@ -371,3 +394,5 @@ already has.
   be implemented without reading the others. Where they differ, `format-v2.md` describes
   the reference client and this document describes the protocol.
 - `encryption.md` is a proposal for encrypted messages; it is not part of version 1.
+- `sessions.md` describes how the reference clients send a reply back to the session that
+  asked (the `re` header and local routing).

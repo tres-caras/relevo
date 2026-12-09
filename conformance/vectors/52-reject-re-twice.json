@@ -1,7 +1,7 @@
 {
- "name": "halt-invalid-revocation-line",
- "section": "3.3",
- "description": "An invalid line in the mailbox's revoked_keys stops all delivery, good messages included.",
+ "name": "reject-re-twice",
+ "section": "4",
+ "description": "`re` at most once.",
  "receiver": {
   "me": "bob",
   "now": "2026-12-09T12:00:00Z",
@@ -22,24 +22,24 @@
     "base64": "YWxpY2UgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJSGpkNUFPSzBpUTU2RDl1YjNJTzI5b2RnWVNVU0RWL1R5cjhSWUdreHN2Swpib2IgbmFtZXNwYWNlcz0iZ2l0IiBzc2gtZWQyNTUxOSBBQUFBQzNOemFDMWxaREkxTlRFNUFBQUFJS1NudXBHbnY4R3NaRG54ZjNiQ1FUbS9oZTJWb3J2T0djamh2MHFXU01heQpjYXJvbCBuYW1lc3BhY2VzPSJnaXQiIHNzaC1lZDI1NTE5IEFBQUFDM056YUMxbFpESTFOVEU1QUFBQUlHSmhRa3ltSzFQdUtvQVkxTCtKdjdpZzJnUytEajNnbDlqMEZiMEFERzR4Cg=="
    },
    {
-    "path": ".relevo/revoked_keys",
+    "path": "msg/bob/20261209T110000Z-a1b2c3d400000035.md",
     "mode": "100644",
-    "base64": "c3NoLWVkMjU1MTkgbm90LWJhc2U2NCEhCg=="
+    "base64": "cmVsZXZvOiAyCm1haWxib3g6IDdmM2EwYzFlOWIyZDRhNmY4YzBlMWQzYjVhN2Y5YzJlCmZyb206IGFsaWNlCnRvOiBib2IKaWQ6IDIwMjYxMjA5VDExMDAwMFotYTFiMmMzZDQwMDAwMDAzNQpleHBpcmVzOiAyMDI2LTEyLTE2VDExOjAwOjAwWgpjcmVhdGVkOiAyMDI2LTEyLTA5VDExOjAwOjAwWgpsZXZlbDogbm90aWZ5CnJlOiAyMDI2MTIwOVQwOTAwMDBaLTBmMGUwZDBjMGIwYTA5MDgKcmU6IDIwMjYxMjA5VDA5MDAwMFotMGYwZTBkMGMwYjBhMDkwOAotLS0KVGhlIHBheW1lbnRzIEFQSSBjaGFuZ2VkOiBhbW91bnQgaXMgbm93IGluIGNlbnRzLgo="
    },
    {
-    "path": "msg/bob/20261209T110000Z-a1b2c3d400000033.md",
+    "path": "msg/bob/20261209T110000Z-a1b2c3d400000035.sig",
     "mode": "100644",
-    "base64": "cmVsZXZvOiAyCm1haWxib3g6IDdmM2EwYzFlOWIyZDRhNmY4YzBlMWQzYjVhN2Y5YzJlCmZyb206IGFsaWNlCnRvOiBib2IKaWQ6IDIwMjYxMjA5VDExMDAwMFotYTFiMmMzZDQwMDAwMDAzMwpleHBpcmVzOiAyMDI2LTEyLTE2VDExOjAwOjAwWgpjcmVhdGVkOiAyMDI2LTEyLTA5VDExOjAwOjAwWgpsZXZlbDogbm90aWZ5Ci0tLQpUaGUgcGF5bWVudHMgQVBJIGNoYW5nZWQ6IGFtb3VudCBpcyBub3cgaW4gY2VudHMuCg=="
-   },
-   {
-    "path": "msg/bob/20261209T110000Z-a1b2c3d400000033.sig",
-    "mode": "100644",
-    "base64": "LS0tLS1CRUdJTiBTU0ggU0lHTkFUVVJFLS0tLS0KVTFOSVUwbEhBQUFBQVFBQUFETUFBQUFMYzNOb0xXVmtNalUxTVRrQUFBQWdlTjNrQTRyU0pEbm9QMjV2Y2c3YjJoMkJoSgpSSU5YOVBLdnhGZ2FUR3k4b0FBQUFLY21Wc1pYWnZMVzF6WndBQUFBQUFBQUFHYzJoaE5URXlBQUFBVXdBQUFBdHpjMmd0ClpXUXlOVFV4T1FBQUFFQWI3a2NIVTQ5d1FpYU9yMlhSU3VsajQwUjgvbkJDRjVxdzhMU1ZtZUhWTUVjenlVRlF5NzF0MzAKdnZlamI2QXdaZ3dqb29ZNmdLSkttRitkeVh1cDBPCi0tLS0tRU5EIFNTSCBTSUdOQVRVUkUtLS0tLQo="
+    "base64": "LS0tLS1CRUdJTiBTU0ggU0lHTkFUVVJFLS0tLS0KVTFOSVUwbEhBQUFBQVFBQUFETUFBQUFMYzNOb0xXVmtNalUxTVRrQUFBQWdlTjNrQTRyU0pEbm9QMjV2Y2c3YjJoMkJoSgpSSU5YOVBLdnhGZ2FUR3k4b0FBQUFLY21Wc1pYWnZMVzF6WndBQUFBQUFBQUFHYzJoaE5URXlBQUFBVXdBQUFBdHpjMmd0ClpXUXlOVFV4T1FBQUFFQWUvSm5ySk83c3g2U0kvT1NvSHdwUmt3WXhkNk41NGlyY1RTUEpDdnFjMTdGSk5qd1RqS2M2dUoKUkdGUkl6WmpoWE9JZkYzUGQ0blJ2MkhvQUt3N0FGCi0tLS0tRU5EIFNTSCBTSUdOQVRVUkUtLS0tLQo="
    }
   ]
  },
  "expect": {
-  "halt": true,
-  "messages": {}
+  "halt": false,
+  "messages": {
+   "20261209T110000Z-a1b2c3d400000035.md": {
+    "outcome": "rejected",
+    "reason": "bad-header"
+   }
+  }
  }
 }

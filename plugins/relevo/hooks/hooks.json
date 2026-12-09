@@ -23,6 +23,13 @@
         ]
       }
     ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/relevo\" hook", "timeout": 5 }
+        ]
+      }
+    ],
     "FileChanged": [
       {
         "hooks": [

@@ -27,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.5.0"
 HERE = Path(__file__).resolve().parent
 RELEVO = os.environ.get("RELEVO_BIN") or str(HERE.parent / "plugins" / "relevo" / "bin" / "relevo")
 PRINCIPAL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -72,12 +72,21 @@ TOOLS = [
                                 "several separated by commas with no spaces (bob,carol), at most 20"},
                          "level": {"type": "string", "enum": list(LEVELS)},
                          "body": {"type": "string", "description": "the message, at most 7000 characters"},
+                         "re": {"type": "string", "description": "when this answers a Relevo message: "
+                                "that message's id (the id attribute shown with it)"},
                      }},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
 ]
 
 
 CANCELLED = object()   # the tool call was cancelled by the client: send no response
+# This server runs once per agent session (Codex, Cursor...). Its sends and reads carry this
+# id, so a reply to something sent from here is labelled for this session (docs/sessions.md).
+# Inside Claude Code it takes the session's own id, so the plugin's hooks of that session
+# recognise what was sent from here.
+_host = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+SESSION = _host if re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", _host, re.ASCII) else "mcp-" + secrets.token_hex(8)
+ID_RE = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{16}", re.ASCII)
 
 
 class Peer:
@@ -188,7 +197,8 @@ def run_relevo(args, stdin=b"", timeout=90):
     """Run the reference client. Its output is safe to show the model: it prints fixed
     messages for git and network errors, never text from the server, as long as
     RELEVO_DEBUG is off, so it is never passed through."""
-    env = dict((k, v) for k, v in os.environ.items() if k != "RELEVO_DEBUG")
+    env = dict((k, v) for k, v in os.environ.items() if k not in ("RELEVO_DEBUG", "CLAUDE_CODE_SESSION_ID"))
+    env["RELEVO_SESSION"] = SESSION
     try:
         p = subprocess.Popen([sys.executable, RELEVO] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=env, start_new_session=True)
@@ -239,7 +249,10 @@ def tool_inbox(peer, args):
 
 
 def tool_send(peer, args, call_id=None):
-    to, level, body = args.get("to"), args.get("level"), args.get("body")
+    to, level, body, re_id = args.get("to"), args.get("level"), args.get("body"), args.get("re")
+    if re_id is not None and not (isinstance(re_id, str) and ID_RE.fullmatch(re_id)):
+        return text("Not sent: `re` must be the id of the message being answered, like "
+                    "20261209T161523Z-0ef6662afa9bf756.", True)
     names = to.split(",") if isinstance(to, str) else []
     if not names or not all(PRINCIPAL_RE.fullmatch(n) for n in names) or len(set(names)) != len(names) \
             or len(names) > MAX_RECIPIENTS:
@@ -264,7 +277,8 @@ def tool_send(peer, args, call_id=None):
                     "are allowed). Remove them and try again.", True)
     result = peer.request("elicitation/create", {
         "message": ("Relevo: send this message, signed with your key?\n\n"
-                    "To: %s\nLevel: %s\n\n%s" % (", ".join(names), level, body)),
+                    "To: %s\nLevel: %s\n%s\n%s" % (", ".join(names), level,
+                                                   "Answers: %s\n" % re_id if re_id else "", body)),
         "requestedSchema": {
             "type": "object",
             "properties": {"send": {"type": "boolean", "title": "Send it",
@@ -278,7 +292,8 @@ def tool_send(peer, args, call_id=None):
     if not isinstance(result, dict) or result.get("action") != "accept" or \
             not isinstance(content, dict) or content.get("send") is not True:
         return text("Not sent: your user did not confirm it.")
-    rc, out = run_relevo(["send", "--to", to, "--level", level], stdin=body.encode("utf-8"), timeout=180)
+    rc, out = run_relevo(["send", "--to", to, "--level", level] + (["--re", re_id] if re_id else []),
+                         stdin=body.encode("utf-8"), timeout=180)
     return text(out or ("Sent." if rc == 0 else "Not sent."), rc != 0)
 
 

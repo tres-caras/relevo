@@ -11,11 +11,13 @@ The user wants to send a message through Relevo. Their arguments: `$ARGUMENTS`
    - Several recipients go comma-separated, with no spaces (`bob,carol`), at most 20. Each one gets
      their own signed copy; it needs a mailbox in format 2.
    - If the user asked you to write the message, draft it. Keep it short and plain.
+   - If this answers a Relevo message that reached this session, note that message's id (the
+     `id` attribute it was shown with). The answer then goes back to the session that asked.
    - The text can be at most 7,000 characters. If it is longer, ask the user whether to shorten it,
      split it into several messages, or put the long part somewhere they both can read (a branch,
      a document) and send where it is.
 2. Never include secrets, credentials, `.env` contents, tokens, or anything the user did not mean to share.
-3. Show the user the exact recipient, level and text.
+3. Show the user the exact recipient, level and text (and which message it answers, if any).
 4. Send it with ONE Bash call, with the text on stdin:
 
 ```bash
@@ -23,6 +25,8 @@ The user wants to send a message through Relevo. Their arguments: `$ARGUMENTS`
 <the text>
 RELEVO_EOF
 ```
+
+   When it answers a message, add `--re <that id>` after the level.
 
    Use a different delimiter if the text contains a line that is exactly `RELEVO_EOF`.
    The permission prompt for that call is the user's approval: do not try to bypass it.

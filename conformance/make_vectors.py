@@ -411,6 +411,27 @@ def build():
            "A newer-format message that has expired is expired, not newer: no update notice for it.",
            base_mailbox() + pair(mid, d, sign(d, "alice")), {mid + ".md": out("expired")})
 
+    # ---- re: the message this one answers (optional, since 0.5; docs/sessions.md)
+    c = NOW - timedelta(hours=1)
+    answered = "20261209T090000Z-0f0e0d0c0b0a0908"
+    mid, d = message(created=c, rest="created: %s\nlevel: notify\nre: %s\n---\n" % (stamp(c), answered),
+                     body="Yes: use cents everywhere.\n")
+    vector("accept-reply-with-re", "4",
+           "A reply names the message it answers with `re`, after `level`. Accepted.",
+           base_mailbox() + pair(mid, d, sign(d, "alice")), {mid + ".md": ok("Yes: use cents everywhere.\n")})
+    mid, d = message(created=c, rest="created: %s\nlevel: notify\nre: not-an-id\n---\n" % stamp(c))
+    vector("reject-re-not-an-id", "4",
+           "`re` must have the id form.",
+           base_mailbox() + pair(mid, d, sign(d, "alice")), {mid + ".md": rej("bad-header")})
+    mid, d = message(created=c, rest="created: %s\nlevel: notify\nre: %s\nre: %s\n---\n" % (stamp(c), answered, answered))
+    vector("reject-re-twice", "4",
+           "`re` at most once.",
+           base_mailbox() + pair(mid, d, sign(d, "alice")), {mid + ".md": rej("bad-header")})
+    mid, d = message(created=c, rest="created: %s\nre: %s\nlevel: notify\n---\n" % (stamp(c), answered))
+    vector("reject-re-before-level", "4",
+           "`re` comes after `level`, not before.",
+           base_mailbox() + pair(mid, d, sign(d, "alice")), {mid + ".md": rej("bad-header")})
+
     # ---- whole-mailbox stops -----------------------------------------------------------
     mid, d = message()
     vector("halt-invalid-revocation-line", "3.3",

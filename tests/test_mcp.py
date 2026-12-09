@@ -309,6 +309,54 @@ class McpServerTest(World2):
         out, _ = self.client("bob").tool("relevo_inbox")
         self.assertIn("ssh://alice@example.test/x.git", out)
 
+    def test_mcp_21_re_goes_on_the_wire_and_the_reply_is_labelled_for_the_server_that_asked(self):
+        c = self.client("alice", answer={"action": "accept", "content": {"send": True}})
+        out, err = c.tool("relevo_send", to="bob", level="notify", body="question from codex\n")
+        self.assertFalse(err, out)
+        asked = out.split()[1]
+        out, err = self.client("bob", answer={"action": "accept", "content": {"send": True}}).tool(
+            "relevo_send", to="alice", level="notify", body="answer\n", re=asked)
+        self.assertFalse(err, out)
+        out, _ = c.tool("relevo_inbox")
+        self.assertIn('re="%s"' % asked, out)
+        self.assertIn("sent from this session", out)
+        bad, err = c.tool("relevo_send", to="bob", level="notify", body="x\n", re="../nope")
+        self.assertTrue(err)
+        self.assertEqual(len(c.elicited), 1)
+        dialog = self.client("bob", answer={"action": "decline"})
+        dialog.tool("relevo_send", to="alice", level="notify", body="y\n", re=asked)
+        self.assertIn("Answers: %s" % asked, dialog.elicited[0]["message"])
+
+    def test_mcp_22_inside_claude_code_the_server_uses_the_session_id_the_hooks_see(self):
+        import test_sessions
+        cfg = self.tmp / "alice" / "config.json"   # every prompt fetches
+        d = json.loads(cfg.read_text())
+        d["poll_seconds"] = 0
+        cfg.write_text(json.dumps(d))
+
+        def hook(sid, event):
+            p = subprocess.run([sys.executable, test_sessions.CLI, "hook"], env=self.env("alice"),
+                               input=test_sessions.hook_input(event, sid, str(self.tmp)).encode(),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            return p.stdout.decode()
+        hook("S1", "SessionStart")
+        hook("S2", "SessionStart")
+        env = dict(self.env("alice"), CLAUDE_CODE_SESSION_ID="S1")
+        c = Client(env, answer={"action": "accept", "content": {"send": True}})
+        self.addCleanup(c.close)
+        out, err = c.tool("relevo_send", to="bob", level="notify", body="asked through MCP\n")
+        self.assertFalse(err, out)
+        asked = out.split()[1]
+        self.assertEqual(json.loads((self.tmp / "alice" / "sent.json").read_text())[asked]["session"], "S1")
+        self.client("bob", answer={"action": "accept", "content": {"send": True}}).tool(
+            "relevo_send", to="alice", level="notify", body="answer for S1\n", re=asked)
+        other = hook("S2", "UserPromptSubmit")
+        self.assertIn("waiting there", other)                 # another session: held, and said so
+        self.assertNotIn("answer for S1", other)
+        out = hook("S1", "UserPromptSubmit")
+        self.assertIn("answer for S1", out)
+        self.assertIn("which you sent from this session", out)
+
     def test_mcp_18_credentials_in_the_remote_never_reach_the_model(self):
         cfg_path = self.tmp / "bob" / "config.json"
         cfg = json.loads(cfg_path.read_text())
