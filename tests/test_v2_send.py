@@ -4,9 +4,14 @@ Run: python3 -m unittest discover -s tests -v"""
 import json
 import subprocess
 
-from test_relevo import HOOK_START
+import os
+import tempfile
+
+from test_relevo import CLI, HOOK_START, load_module
 from test_v2 import old_binary
 from v2world import MAILBOX_ID, OTHER_ID, World2
+
+RELEASE_020 = "8665bc0"   # main after milestone 3: the 0.2.0 plugin
 
 
 def mailbox_file(fmt, mid=MAILBOX_ID):
@@ -108,6 +113,7 @@ class TestSendV2(SendWorld):
         self.assertFalse([x for x in self.tree() if x.startswith("inbox/")])
         st = self.cli("alice", "status").stdout
         self.assertIn("sending:    format 2 (WARNING: the mailbox says format 1", st)
+        self.assertEqual(self.cfg("alice")["sender_format"], 2)
         # a client that never saw format 2 keeps sending 1
         self.assertIn("sending:    format 1", self.cli("carol", "status").stdout)
 
@@ -140,17 +146,21 @@ class TestSendV2(SendWorld):
         self.assertIn("msg/bob/%s.md" % mid, self.tree())
         self.assertIn("mailbox: " + MAILBOX_ID, self.show("msg/bob/%s.md" % mid).decode())
 
-    def test_v2_68_dry_run_uses_the_last_fetched_tip_and_records_nothing(self):
+    def test_v2_68_dry_run_does_not_fetch_and_records_nothing(self):
         self.set_format(2)
-        self.cli("alice", "status")
-        self.hook("alice")   # fetch, so the local tip has the format 2 file
+        self.hook("alice")   # alice's last fetched tip asks for format 2
+        local = self.git(str(self.tmp / "alice" / "mailbox.git"), "rev-parse", "refs/remotes/origin/main")
+        self.set_format(1)   # the remote moved on; a dry run must not see it
         before = self.remote_tip()
+        cfg_before = (self.tmp / "alice" / "config.json").read_text()
         p = self.cli("alice", "send", "--to", "bob", "--level", "notify", "--dry-run", input=b"prueba\n")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("format 2", p.stdout)
         self.assertIn("relevo: 2\nmailbox: " + MAILBOX_ID, p.stdout)
         self.assertEqual(self.remote_tip(), before)
-        self.assertEqual(self.cfg("alice").get("sender_format", 1), 1)
+        self.assertEqual(self.git(str(self.tmp / "alice" / "mailbox.git"), "rev-parse", "refs/remotes/origin/main"),
+                         local, "a dry run does not fetch")
+        self.assertEqual((self.tmp / "alice" / "config.json").read_text(), cfg_before)
 
     def test_v2_69_a_receiver_with_min_format_2_gets_what_a_format_2_sender_sends(self):
         self.set_format(2)
@@ -175,6 +185,54 @@ class TestSendV2(SendWorld):
         self.assertIn("too long", p.stderr)
         self.assertEqual(self.remote_tip(), before)
 
+    def test_v2_73_a_mailbox_file_that_is_too_large_or_not_a_file_stops_sending(self):
+        self.set_format(None, raw=mailbox_file(1) + b"#" * 300000)
+        self.send_fails("alice", "malformed")
+        self.assertIn("sending:    BLOCKED", self.cli("alice", "status").stdout)
+        self.forge({".relevo/mailbox": ("100644", None), ".relevo/mailbox/x": ("100644", b"x\n")})
+        self.send_fails("alice", "malformed")
+
+    def test_v2_74_the_floor_and_the_pin_are_read_again_before_each_attempt(self):
+        m = load_module()
+        os.environ["RELEVO_HOME"] = str(self.tmp / "alice")
+        try:
+            cfg = m.Cfg().load()   # floor 1 in memory
+            self.write_cfg("alice", sender_format=2)   # another send raised it meanwhile
+            self.hook("alice")
+            fmt, said = m.sending_format(cfg, m.local_tip(cfg))
+            self.assertEqual((fmt, said), (2, 1))
+            # a command that read the config before the floor rose does not undo it
+            stale = m.Cfg().load()
+            stale.data["sender_format"] = 1
+            self.write_cfg("alice", sender_format=2)
+            m.update_config(stale, delivery="notice")
+            self.assertEqual(self.cfg("alice")["sender_format"], 2)
+            self.assertEqual(self.cfg("alice")["delivery"], "notice")
+            m.update_config(stale, sender_format=1)
+            self.assertEqual(self.cfg("alice")["sender_format"], 2, "it never goes down")
+        finally:
+            del os.environ["RELEVO_HOME"]
+
+    def test_v2_76_a_key_held_by_the_agent_as_key_colon_colon_signs_format_2(self):
+        agent = subprocess.run(["ssh-agent", "-s"], stdout=subprocess.PIPE).stdout.decode()
+        env = dict(x.split("=", 1) for x in agent.replace(";", "\n").split("\n") if "=" in x and "SSH_" in x)
+        env = {k.strip(): v.strip() for k, v in env.items()}
+        try:
+            subprocess.run(["ssh-add", "-q", self.keys["alice"]], env=dict(os.environ, **env), check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with open(self.keys["alice"] + ".pub") as f:
+                pub = " ".join(f.read().split()[:2])
+            self.write_cfg("alice", signing_key="key::" + pub)
+            self.set_format(2)
+            e = dict(self.env("alice"), SSH_AUTH_SOCK=env["SSH_AUTH_SOCK"])
+            p = subprocess.run([CLI, "send", "--to", "bob", "--level", "notify"], input=b"desde el agente\n",
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn(b"format 2", p.stdout)
+            self.assertIn("desde el agente", self.context(self.hook("bob")))
+        finally:
+            subprocess.run(["kill", env.get("SSH_AGENT_PID", "0")], stderr=subprocess.PIPE)
+
     def test_v2_72_a_failed_signature_sends_nothing(self):
         self.set_format(2)
         self.write_cfg("alice", signing_key=str(self.tmp / "no-such-key"))
@@ -197,6 +255,19 @@ class TestSendWithRelease011(SendWorld):
         self.assertNotIn(b"solo para 0.2", p.stdout)
         st = json.loads((self.tmp / "bob" / "state.json").read_text())
         self.assertFalse([k for k in st["seen"] if mid in k], st["seen"])
-        # the same home, back on 0.2.0, delivers it once
+        # the same home, now on the current binary, delivers it once
         self.assertIn("solo para 0.2", self.context(self.hook("bob")))
         self.assertIsNone(self.hook("bob"))
+
+    def test_v2_77_a_020_receiver_gets_what_a_format_2_sender_sends(self):
+        old020 = old_binary(self.tmp / "relevo-0.2.0", commit=RELEASE_020)
+        if old020 is None:
+            self.skipTest("no git history with the 0.2.0 binary")
+        self.set_format(2)
+        mid = self.send("alice", "bob", "para la 0.2.0")
+        p = subprocess.run([old020, "hook"], input=HOOK_START.encode(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=self.env("bob"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        ctx = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("para la 0.2.0", ctx)
+        self.assertIn('id="%s"' % mid, ctx)

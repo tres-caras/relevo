@@ -774,6 +774,15 @@ adds.
   over the exact bytes of the file, with the same key that signs the commit. Both go in one
   signed commit. The size limits apply with the longer header, and the signature must fit in
   8192 bytes.
+- **The floor and the pin are read again before each push attempt,** and every command that
+  changes `config.json` (`send`, `set`, `trust`, `reset-mailbox-id`) re-reads it under its
+  own lock (`config.lock`) and changes only its keys, so a command that loaded the config
+  earlier can't undo a raised floor. `sender_format` and `min_format` only go up there too.
+- **A `.relevo/mailbox` that is there but is not a regular file, or is too large,** counts as
+  malformed, not as missing.
+- **Keys:** a path to a key file, or git's `key::<public key>` for a key held by the agent.
+  A key with a passphrase asks for it in the terminal, as git does for the commit; that was
+  not tested here.
 - **`relevo status`** shows the format it would send, or why sending is blocked.
 - **`--dry-run`** decides the format against the last fetched tip, without fetching, and
   records nothing.
@@ -786,9 +795,19 @@ adds.
 - **A missing `.relevo/mailbox` is not an error:** with the floor at 1 it means format 1, as
   in 0.1.1; with the floor at 2 the client keeps sending format 2, bound to its pin.
 
-**Tested with the real 0.1.1 binary:** a 0.1.1 receiver does not see what a format 2 sender
-writes and records nothing about it; the same `RELEVO_HOME`, back on 0.3.0, delivers it once
-(`TestSendWithRelease011`).
+**Tested with the released binaries:** a 0.1.1 receiver does not see what a format 2 sender
+writes and records nothing about it, and the same `RELEVO_HOME`, on 0.3.0, delivers it once;
+a 0.2.0 receiver delivers it (`TestSendWithRelease011`). A copy of a real test mailbox, with
+its people's own keys, sent and received format 2 the same way.
+
+**Cross review.** Codex reviewed the diff and found four defects, all fixed with a test: a
+send that had loaded its config before another send raised the floor could still send
+format 1; a `relevo set` or a mailbox id pin that had loaded the config earlier could write
+the floor back down; a `.relevo/mailbox` too large to read, or a folder, counted as missing;
+`key::` keys failed to sign format 2. It also pointed at tests that did not prove what they
+said (a dry run that could have fetched; no 0.2.0 receiver); those were rewritten. Not
+covered by a test: a signature over 8192 bytes (no usual key makes one) and a passphrase
+prompt.
 
 ## Appendix A. Feasibility on Claude Code 2.1.235
 
