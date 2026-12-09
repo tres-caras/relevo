@@ -1,0 +1,54 @@
+# The whole suite and both conformance readers, on every pull request and every push.
+# Actions are pinned by commit; the comment says which release that is.
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.9"     # the oldest the README supports
+          - os: ubuntu-latest
+            python: "3.14"
+          - os: macos-latest
+            python: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce   # v7.2.0
+        with:
+          node-version: "24"
+      - name: Versions
+        run: |
+          python --version
+          node --version
+          git --version
+          ssh -V
+      - name: Suite
+        working-directory: tests
+        run: python -m unittest discover -s .
+      - name: Conformance, reference reader
+        run: python conformance/run.py -- python conformance/adapters/reference.py
+      - name: Conformance, independent reader
+        run: python conformance/run.py -- node conformance/independent/relevo-verify.mjs
