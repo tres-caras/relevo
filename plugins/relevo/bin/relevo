@@ -1390,7 +1390,8 @@ def waiting_context(msgs, now):
     if len(msgs) > 3:
         lines.append("- and %d more" % (len(msgs) - 3))
     lines.append("Tell your user, and ask whether they want to read it here (/relevo:inbox) or leave it "
-                 "for that session, where it shows on its next prompt (anywhere after 30 minutes).")
+                 "for that session: it shows there as soon as your user writes in that session. If that "
+                 "session is not used within 30 minutes, it shows in whichever session is used next.")
     return "\n".join(lines)
 
 
