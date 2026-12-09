@@ -19,14 +19,20 @@ so it does not depend on any one agent.
 - **A protocol** (`docs/protocol.md`): the mailbox, the message, the verification steps,
   how messages are shown to a model, what the agent must and must not do, sending, and
   three conformance classes (Reader, Sender, Agent).
-- **Two implementations of the Reader** that agree on all 51 test vectors
+- **Two implementations of the Reader** that agree on all 53 test vectors
   (`conformance/vectors/`): the reference client in Python, and one written in JavaScript by
   another agent (Codex) from the protocol text alone, without seeing the reference code.
   The first round of that exercise found four places where the text was ambiguous and the
   two implementations disagreed (a CR in the body, a leading zero in the version, the exact
   second of expiry, the mode of the revocation list); the text was fixed, and the second
-  round passed from the text alone. Its notes, including what is still open, are in
+  round passed from the text alone. Two more rounds followed a review of the text (bad bytes
+  in a key list; where expiry is decided): each time the text was fixed first and the
+  independent reader followed it to 53/53. Its notes, including what is still open, are in
   `conformance/independent/NOTES.md`.
+- **Two reviews of the whole change by another agent** (Codex), with every finding fixed and
+  covered by a test that fails without the fix: among them, how the MCP server matches the
+  host's answer to its dialog, a cancelled call, a push whose answer is lost, and a bad byte
+  in a key list.
 - **Two integrations:** a Claude Code plugin (hooks deliver messages on session start and on
   each prompt; a skill sends) and an MCP server for any MCP host (`docs/mcp.md`), whose send
   goes through the host's own confirmation dialog (MCP elicitation).

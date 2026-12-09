@@ -32,7 +32,7 @@ The rules don't depend on Claude. [docs/protocol.md](docs/protocol.md) writes th
 any agent: the mailbox, the message, how a receiver verifies it, how it is shown to a model,
 what the agent must and must not do with it, and how sending needs the person. Around it:
 
-- **Test vectors** ([conformance/](conformance/README.md)): 51 cases, from a good message to
+- **Test vectors** ([conformance/](conformance/README.md)): 53 cases, from a good message to
   a replay from another mailbox, with the outcome each one must get. Two implementations
   agree on all of them: the reference client, and one written by another agent (Codex) in
   JavaScript from the protocol text alone. Its notes on what the text left open are in
