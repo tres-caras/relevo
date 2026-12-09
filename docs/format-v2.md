@@ -1,10 +1,11 @@
 # Relevo format v2 and faster delivery
 
-**Status: the receiving side and the doorbell are implemented (0.2.0); the rest is
-proposed.** Version 0.2.0 reads format 2 (sections 2 to 6), pins the mailbox id, and has the
-doorbell with wake off (sections 7 and 8). Section 12 says exactly what is in the code and
-where it differs from this text. Still not implemented: sending format 2 and the sender
-floor, the `poll` trigger, and `wake` (section 9 lists what has to be settled first). The
+**Status: reading, sending and the doorbell are implemented; the rest is proposed.**
+Version 0.2.0 reads format 2 (sections 2 to 6), pins the mailbox id, and has the doorbell with
+wake off (sections 7 and 8). Version 0.3.0 sends format 2 when the mailbox asks for it, with
+the sender floor (section 5). Sections 12 and 13 say exactly what is in the code and where it
+differs from this text. Still not implemented: the `poll` trigger and `wake` (section 9 lists
+what has to be settled first). The
 rules were corrected after a review by another agent (18 points, table in section 10), and
 a later, independent review found the format v2 rules a sound basis to implement. The
 feasibility tests for `wake` are in the appendix.
@@ -23,6 +24,7 @@ feasibility tests for `wake` are in the appendix.
 10. Review: 18 points and what changed
 11. Extension points
 12. What 0.2.0 implements
+13. What 0.3.0 adds: sending format 2
 
 Appendix A. Feasibility on Claude Code 2.1.235 ·
 Appendix B. Sources
@@ -753,6 +755,40 @@ delivered the message. That turn was started by a notice from Claude's own backg
 task, not by a person: with content `full`, the text reaches such turns too, as in 0.1.1
 (Appendix A, Q3a). It is the turn-origin limit of section 9, not something the doorbell
 adds.
+
+## 13. What 0.3.0 adds: sending format 2
+
+**In the code** (`send_message`, `sending_format`, `sign_v2`), with tests in
+`tests/test_v2_send.py`:
+
+- **The format to send** is the higher of the mailbox's `format` (in `.relevo/mailbox` at the
+  fetched tip) and the client's own floor, `sender_format` in `config.json`. Sending raises
+  the floor to what it saw; nothing lowers it. A mailbox that goes back to `format: 1` gets
+  format 2 anyway, with a warning on `send` and in `relevo status`.
+- **It fails closed, with no fallback:** a malformed `.relevo/mailbox`, or a `format` other
+  than 1 or 2 («update Relevo»), stops sending. Format 2 needs a valid local mailbox pin, and
+  a mailbox id different from the pin stops sending too. Nothing is pushed in any of these
+  cases, and no format 1 copy is sent instead.
+- **The message** is `msg/<to>/<id>.md` with the frozen envelope bound to the local pin, then
+  `created` and `level`, and `msg/<to>/<id>.sig`, from `ssh-keygen -Y sign -n relevo-msg`
+  over the exact bytes of the file, with the same key that signs the commit. Both go in one
+  signed commit. The size limits apply with the longer header, and the signature must fit in
+  8192 bytes.
+- **`relevo status`** shows the format it would send, or why sending is blocked.
+- **`--dry-run`** decides the format against the last fetched tip, without fetching, and
+  records nothing.
+
+**Where the code differs from the text, on purpose:**
+
+- **The floor rises when the client sends,** not on every fetch. A client that only reads
+  keeps sending what the mailbox asks for at that moment; the floor only protects what it has
+  already sent in format 2. `relevo status` reads the mailbox without raising it.
+- **A missing `.relevo/mailbox` is not an error:** with the floor at 1 it means format 1, as
+  in 0.1.1; with the floor at 2 the client keeps sending format 2, bound to its pin.
+
+**Tested with the real 0.1.1 binary:** a 0.1.1 receiver does not see what a format 2 sender
+writes and records nothing about it; the same `RELEVO_HOME`, back on 0.3.0, delivers it once
+(`TestSendWithRelease011`).
 
 ## Appendix A. Feasibility on Claude Code 2.1.235
 
