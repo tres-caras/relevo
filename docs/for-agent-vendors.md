@@ -19,7 +19,7 @@ so it does not depend on any one agent.
 - **A protocol** (`docs/protocol.md`): the mailbox, the message, the verification steps,
   how messages are shown to a model, what the agent must and must not do, sending, and
   three conformance classes (Reader, Sender, Agent).
-- **Two implementations of the Reader** that agree on all 53 test vectors
+- **Two implementations of the Reader** that agree on all 57 test vectors
   (`conformance/vectors/`): the reference client in Python, and one written in JavaScript by
   another agent (Codex) from the protocol text alone, without seeing the reference code.
   The first round of that exercise found four places where the text was ambiguous and the
@@ -27,7 +27,7 @@ so it does not depend on any one agent.
   second of expiry, the mode of the revocation list); the text was fixed, and the second
   round passed from the text alone. Two more rounds followed a review of the text (bad bytes
   in a key list; where expiry is decided): each time the text was fixed first and the
-  independent reader followed it to 53/53. Its notes, including what is still open, are in
+  independent reader followed it to 53/53. A fifth round added the `re` header (0.5): 57/57. Its notes, including what is still open, are in
   `conformance/independent/NOTES.md`.
 - **Two reviews of the whole change by another agent** (Codex), with every finding fixed and
   covered by a test that fails without the fix: among them, how the MCP server matches the

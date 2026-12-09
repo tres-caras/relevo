@@ -85,7 +85,7 @@ Reason | Step of section 5
 `not-for-me` | 5: `to` is not the receiver
 `other-mailbox` | 5: `mailbox` is not the receiver's pin
 `id-mismatch` | 5: `id` is not the file name
-`bad-header` | 7: after the envelope, not exactly `created`, `level`, `---`
+`bad-header` | 7: after the envelope, not exactly `created`, `level`, an optional `re`, `---`
 `bad-level` | 7: a level other than `notify` or `suggest`
 `future-created` | 8: `created` more than 5 minutes after `now`
 `bad-expiry` | 8: `expires` not after `created`, or more than 30 days after it

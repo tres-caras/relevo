@@ -167,7 +167,8 @@ Body text, UTF-8.
 - **Version 2** continues with exactly `created: <time>`, `level: <level>`, optionally
   `re: <id>`, then `---` and the body (everything after that line, possibly empty). No
   other key is allowed, and none twice.
-  - `re` (since 0.5): the id of the message this one answers, in the `id` form. It is
+  - `re` (since 0.5): the id of the message this one answers, matching the `id` pattern
+    (the pattern only: its date is not checked, and it need not name a message the reader has). It is
     signed like the rest, but it is the sender's claim about a conversation and nothing
     more: it never makes a message more trusted and grants nothing. A client MAY use it to
     decide which of its person's sessions shows the message first (section 7,
