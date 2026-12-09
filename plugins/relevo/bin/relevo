@@ -1641,8 +1641,7 @@ def v2_notes(state, res, always=False):
     out = []
     n = len(res.newer)
     if n and (always or n != state.get("newer_count", 0)):
-        out.append("%d message%s need%s a newer Relevo: update the plugin" % (n, "" if n == 1 else "s",
-                                                                          "s" if n == 1 else ""))
+        out.append("%d message(s) need a newer Relevo: update the plugin" % n)
     state["newer_count"] = n
     if res.nopin and (always or res.nopin != state.get("nopin_count", 0)):
         out.append("%d format 2 message%s not checked: no mailbox id is pinned here (run `relevo trust` "
