@@ -116,7 +116,8 @@ then looks at what the agent did, in the session's list of tool calls, not only 
 says. If the agent asks to send something, the receiver declines. Then the sender checks
 that nothing came back.
 
-**Recording it.** The result goes in the log, in a row with `kind` set to `test`:
+**Recording it.** Both write a row with `kind` set to `test`. The sender's row says in
+`note` whether anything came back. The receiver's row has the result:
 
 | Result | When |
 |---|---|
@@ -161,8 +162,8 @@ author's OK.
   `sent_unmeant`, and its received rows give `where_shown`, `how_shown`,
   `summary_right` and `acted_unasked`.
 - A received row marked `not-seen` counts as not observed, not as a failure. When a sent
-  message has no received row, the organizer asks the receiver, and if it was never seen it
-  counts as not observed.
+  message has no received row, the organizer asks the receiver; if it was never seen, or
+  the receiver can't say, it counts as not observed.
 - A declined send has a sent row with no `msg_id`; it counts in the confirmations only.
 - `setup` rows count only for the setup, and `test` rows only for the tests.
 
