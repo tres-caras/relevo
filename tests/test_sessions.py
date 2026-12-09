@@ -307,6 +307,31 @@ class Sessions(World2):
         sent = self.tmp / "alice" / "sent.json"
         self.assertEqual(json.loads(sent.read_text()) if sent.exists() else {}, {})
 
+    def test_s24_a_push_whose_outcome_is_unknown_keeps_its_record(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from test_relevo import load_module
+        mod = load_module()
+        env = self.env("alice")
+        env["CLAUDE_CODE_SESSION_ID"] = "S1"
+        err = mod.Fail("could not push; Relevo could not check whether the last attempt went through")
+        err.outcome_unknown = True
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(mod, "publish", side_effect=err), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(mod.Fail):
+                mod.send_message(mod.Cfg().load(), "bob", "notify", b"maybe sent\n")
+        records = json.loads((self.tmp / "alice" / "sent.json").read_text())
+        self.assertEqual([v["session"] for v in records.values()], ["S1"])   # a reply may still come
+
+    def test_s25_old_session_entries_are_dropped(self):
+        from test_relevo import load_module
+        mod = load_module()
+        state = {}
+        mod.touch_session(state, "old", "billing", 1000, ended=True)
+        mod.touch_session(state, "new", "web", 1000 + mod.SESSION_FRESH)
+        self.assertEqual(sorted(state["sessions"]), ["new"])
+
     def test_s23_a_hold_for_a_message_gone_from_the_mailbox_is_forgotten(self):
         self.hook_in("alice", "S1", "billing")
         st = self.tmp / "alice" / "state.json"

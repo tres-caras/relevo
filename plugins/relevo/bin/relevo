@@ -1308,7 +1308,8 @@ def touch_session(state, sid, folder, now, ended=False):
     if ended:
         rec["ended"] = now
     ss[sid] = rec
-    for k in [k for k, v in ss.items() if now - v.get("at", 0) > 7 * 86400]:
+    # Past SESSION_FRESH an entry decides nothing (route() then goes by the send alone).
+    for k in [k for k, v in ss.items() if now - v.get("at", 0) >= SESSION_FRESH]:
         del ss[k]
     # Over the cap, open sessions go first: losing one only ends a hold early, while losing
     # an end marker could hold a reply for a session that is gone.
@@ -2164,7 +2165,9 @@ def publish(cfg, make_files, message, attempts=5):
         except (GitError, Fail):
             unknown = "; Relevo could not check whether the last attempt went through, so look " \
                       "at the mailbox before sending again"
-    raise Fail("could not push after %d attempts: %s%s" % (attempts, shown(last), unknown))
+    err = Fail("could not push after %d attempts: %s%s" % (attempts, shown(last), unknown))
+    err.outcome_unknown = bool(unknown)
+    raise err
 
 
 def sending_format(cfg, tip):
@@ -2373,11 +2376,12 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
         eprint("note: could not record where this was sent from; a reply will show in any session")
     try:
         commit, tries = publish(cfg, make_files, what)
-    except BaseException:
-        try:
-            forget_sent(cfg, [ids[r] for r in recipients])
-        except Exception:
-            pass
+    except Fail as e:
+        if not getattr(e, "outcome_unknown", False):   # surely not sent: the records go
+            try:
+                forget_sent(cfg, [ids[r] for r in recipients])
+            except Exception:
+                pass
         raise
     if tries > 1:
         eprint("note: the first push raced with another one; sent on attempt %d" % tries)
