@@ -4,7 +4,7 @@ A mailbox in git that lets the coding agents of different people pass messages t
 other: Claude Code with the plugin, Codex or any other agent through the MCP server. All
 checks run on the receiving side.
 
-> **Status: v0.5, experimental.** Small, unaudited, built to learn, and not yet used
+> **Status: v0.6, experimental.** Small, unaudited, built to learn, and not yet used
 > between two real people over time. Read the limits below before you use it for anything
 > that matters.
 
@@ -282,8 +282,11 @@ real people: [docs/for-agent-vendors.md](docs/for-agent-vendors.md), "A pilot, c
 
 Version 0.5 sends a reply back to the session that asked: a reply names the message it
 answers (`re`), each send is noted locally with the session it came from, and a reply waits
-for that session while it may still be open ([docs/sessions.md](docs/sessions.md)). Waking
-that session is the next step, and needs the wake proposal above.
+for that session while it may still be open ([docs/sessions.md](docs/sessions.md)). In 0.6
+every other session you type in says so once: you see which of your questions it answers,
+and Claude is told who answered and from where (never the text), so it can ask whether you
+want to read it there. Waking the session that
+asked is the next step, and needs the wake proposal above.
 
 ## License
 

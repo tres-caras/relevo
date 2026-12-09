@@ -55,7 +55,7 @@ BODY_CAP = 7000                # characters per message, so one block always fit
 ALLOWED_PATH = ".relevo/allowed_signers"
 REVOKED_PATH = ".relevo/revoked_keys"
 MAILBOX_PATH = ".relevo/mailbox"
-RELEVO_VERSION = "0.5.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
+RELEVO_VERSION = "0.6.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
 
 # Format v2, read side (docs/format-v2.md). Sending stays v1 in this version.
 MSG_NS = "relevo-msg"          # the ssh-keygen namespace of a v2 signature, fixed forever
@@ -68,6 +68,7 @@ SESSION_FRESH = 7200           # ...and only while that session was active this 
 SENT_KEEP = 60 * 86400         # how long the local record of where each send came from is kept
 SENT_CAP = 2000
 SESSIONS_CAP = 200
+ROUTING_CAP = 200
 MAILBOX_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 V2_NEW_PER_CHECK = 200         # new msg/ candidates started per check
 SEEN_CAP = 10000               # decision records kept for msg/ files no longer delivered
@@ -1259,8 +1260,21 @@ def folder_label(path):
 def sent_record_ok(k, v):
     return (isinstance(k, str) and ID_RE.fullmatch(k) is not None and isinstance(v, dict)
             and isinstance(v.get("to"), str) and isinstance(v.get("at"), int) and not isinstance(v["at"], bool)
+            and 0 <= v["at"] < 10 ** 11
             and (v.get("session") is None or (isinstance(v["session"], str) and SESSION_RE.fullmatch(v["session"])))
-            and (v.get("dir") is None or isinstance(v["dir"], str)))
+            and (v.get("dir") is None or isinstance(v["dir"], str))
+            and (v.get("what") is None or (isinstance(v["what"], str) and len(v["what"]) <= 80)))
+
+
+def first_words(text, n=60):
+    """The start of a message on one line, to recognise it by: kept on this computer only."""
+    t = " ".join(clean(text).split())
+    return t if len(t) <= n else t[:n].rstrip() + "…"
+
+
+def when(ts, now):
+    """14:32, or 2026-12-08 14:32 when it was not in the last 20 hours (local time)."""
+    return time.strftime("%H:%M" if now - ts < 20 * 3600 else "%Y-%m-%d %H:%M", time.localtime(ts))
 
 
 def load_sent(cfg):
@@ -1328,7 +1342,7 @@ def route(state, sent, m, sid, now):
         return False
     asked = o.get("session")
     m["origin"] = {"id": rid, "to": o["to"], "mine": bool(sid) and asked == sid, "dir": o.get("dir"),
-                   "agent": bool(asked)}
+                   "agent": bool(asked), "at": o["at"], "what": o.get("what")}
     if not asked or asked == sid:
         return False
     s = state.get("sessions", {}).get(asked) or {}
@@ -1343,7 +1357,16 @@ def route(state, sent, m, sid, now):
     return now - routing[m["key"]] < HOLD_MAX and now + HOLD_MAX < m.get("expires_ts", 0)
 
 
-def origin_line(m):
+def asked_what(o, now, words=False):
+    """at 14:32, and with words=True: "the first words…" of what the person sent. The words
+    go to the person only, never to the model: they may quote someone else."""
+    out = "at %s" % when(o["at"], now)
+    if words and o.get("what"):
+        out += " (" + json.dumps(first_words(o["what"]), ensure_ascii=False) + ")"
+    return out
+
+
+def origin_line(m, now=None):
     o = m.get("origin")
     if not o:
         return None
@@ -1353,7 +1376,39 @@ def origin_line(m):
         where = "another session" if o.get("agent") else "a terminal"
         if o.get("dir"):
             where += ", in the folder %s" % o["dir"]
-    return "(%s says this answers your message %s, which you sent from %s.)" % (o["to"], o["id"], where)
+    return "(%s says this answers your message %s, which you sent from %s %s.)" % (
+        o["to"], o["id"], where, asked_what(o, now or now_ts()))
+
+
+def waiting_context(msgs, now):
+    """What the model is told about replies held for another session: who and for what,
+    never their text (docs/sessions.md)."""
+    lines = ["Relevo: %s verified repl%s waiting for another of your user's sessions, so the text is "
+             "not shown here:" % ("a" if len(msgs) == 1 else str(len(msgs)), "y is" if len(msgs) == 1 else "ies are")]
+    for m in msgs[:3]:
+        o = m["origin"]
+        lines.append("- from %s, which says it answers what your user asked from %s %s" % (
+            m["from"], "the session in the folder %s" % o["dir"] if o.get("dir") else "another session",
+            asked_what(o, now)))
+    if len(msgs) > 3:
+        lines.append("- and %d more" % (len(msgs) - 3))
+    lines.append("Tell your user, and ask whether they want to read it here (/relevo:inbox) or leave it "
+                 "for that session: it shows there as soon as your user writes in that session. If that "
+                 "session is not used within 30 minutes, it shows in whichever session is used next.")
+    return "\n".join(lines)
+
+
+def waiting_note(msgs, now):
+    """The same, for the person: with the first words of their question, so they know which."""
+    items = []
+    for m in msgs[:3]:
+        o = m["origin"]
+        items.append("a message from %s that says it answers what you asked %s%s" % (
+            m["from"], "from %s " % o["dir"] if o.get("dir") else "", asked_what(o, now, words=True)))
+    if len(msgs) > 3:
+        items.append("%d more" % (len(msgs) - 3))
+    return ("%s: waiting there, it shows as soon as you write in that session; to read it here, /relevo:inbox"
+            % "; ".join(items))
 
 
 # ------------------------------------------------------------------------- framing
@@ -1798,21 +1853,28 @@ def hook_run(cfg, event, start=None):
         sent = load_sent(cfg)
         elsewhere = [m for m in pending if route(state, sent, m, sid, now)]
         pending = [m for m in pending if m not in elsewhere]
-        told = set(state.get("routing_told", []))
-        fresh_wait = [m for m in elsewhere if m["key"] not in told]
-        if fresh_wait:
-            dirs = sorted(set(m["origin"]["dir"] or "?" for m in fresh_wait))
-            notes.append("%s from %s, marked as an answer to something sent from another session (folder "
-                         "%s), waiting there: it shows on that session's next prompt; to read it here, "
-                         "/relevo:inbox"
-                         % ("a message" if len(fresh_wait) == 1 else "%d messages" % len(fresh_wait),
-                            summarize_senders(fresh_wait), ", ".join(dirs)))
+        # Every session the person uses says so once, to them and to Claude (never the text).
+        # Its own key: 0.5 kept "routing_told" as one list for all sessions.
+        told = state.get("told_by_session")
+        if not isinstance(told, dict):
+            told = {}
+        me = sid or ""
+        fresh_wait = [m for m in elsewhere if me not in told.get(m["key"], [])
+                      and len(told.get(m["key"], [])) < SESSIONS_CAP]
+        wait_ctx = waiting_context(fresh_wait, now) if fresh_wait else ""
         shown = []
         for m in pending:   # measured as rendered, with room for the closing note
             if shown and (len(shown) >= HOOK_MAX_MESSAGES
-                          or len(frame(shown + [m], "x" * NOTE_ROOM, notice)) > HOOK_MAX_CHARS):
+                          or len(frame(shown + [m], "x" * NOTE_ROOM, notice)) + len(wait_ctx) + 2 > HOOK_MAX_CHARS):
                 break
             shown.append(m)
+        if shown and wait_ctx and \
+                len(frame(shown, "x" * NOTE_ROOM, notice)) + len(wait_ctx) + 2 > HOOK_MAX_CHARS:
+            # No room beside this long message: the person is still told (below, outside the
+            # model's budget); the model is not, this time. Nothing is put off for the note.
+            wait_ctx = ""
+        if fresh_wait:
+            notes.append(waiting_note(fresh_wait, now))
         # Files git failed on are tried again at the next fetch, not on every prompt.
         retry = [k for k in res.unchecked_keys if k not in state.get("trouble", [])]
         more = more_waiting(len(pending) - len(shown), len(retry))
@@ -1887,7 +1949,7 @@ def hook_run(cfg, event, start=None):
                         "/relevo:inbox." % (left, "" if left == 1 else "s"))
             else:
                 note = more + "; they arrive on your next prompts or with /relevo:inbox." if more else None
-            ctx = frame(shown, note, notice) if shown else None
+            ctx = "\n\n".join(x for x in (frame(shown, note, notice) if shown else "", wait_ctx) if x) or None
             emit(event, ctx, "Relevo: " + "; ".join(parts) if parts else None)
         # Recorded only once the output went out: if printing fails (or the hook is killed
         # before it), the messages are shown again next time instead of being lost.
@@ -1901,7 +1963,11 @@ def hook_run(cfg, event, start=None):
         routing = state.get("routing", {})
         for k in [k for k, t in routing.items() if k not in res.present or now - t > 2 * 86400]:
             del routing[k]   # gone from the mailbox, or long past any hold
-        state["routing_told"] = sorted((told | set(m["key"] for m in fresh_wait)) & set(routing))
+        for k in sorted(routing, key=lambda k: routing[k])[:max(0, len(routing) - ROUTING_CAP)]:
+            del routing[k]
+        for m in fresh_wait:
+            told[m["key"]] = (told.get(m["key"], []) + [me])[-SESSIONS_CAP:]
+        state["told_by_session"] = dict((k, v) for k, v in told.items() if k in routing and isinstance(v, list))
         # Held replies keep the next hooks checking from the last fetch, so the session that
         # asked gets one on its next prompt without waiting out poll_seconds.
         state["backlog"] = (more is not None and not overflow) or bool(elsewhere)
@@ -2371,6 +2437,7 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
     try:
         sid = current_session()
         note_sent(cfg, dict((ids[r], {"to": r, "session": sid, "dir": folder_label(os.getcwd()), "at": created,
+                                      "what": first_words(body),
                                       **({"re": re_id} if re_id else {})}) for r in recipients), created)
     except Exception:
         eprint("note: could not record where this was sent from; a reply will show in any session")

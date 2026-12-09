@@ -27,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.6.0"
 HERE = Path(__file__).resolve().parent
 RELEVO = os.environ.get("RELEVO_BIN") or str(HERE.parent / "plugins" / "relevo" / "bin" / "relevo")
 PRINCIPAL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")

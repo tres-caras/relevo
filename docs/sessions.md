@@ -1,7 +1,7 @@
 # Replies go back to the session that asked
 
-> **Status: implemented in 0.5, in the Claude Code plugin and the MCP server. Waking that
-> session is proposed, not implemented.**
+> **Status: implemented in 0.5, in the Claude Code plugin and the MCP server; 0.6 tells every
+> session you use, and its agent. Waking the session that asked is proposed, not implemented.**
 
 ## The problem
 
@@ -29,9 +29,11 @@ of the working folder. The session is:
 | Codex, Cursor, any other MCP host | the MCP server's own id (`mcp-…`, one server per agent session), passed as `RELEVO_SESSION` |
 | A terminal | none |
 
-This stays on the computer: it is not in the message. It is written before the push, so a
-fast reply never finds it missing, and a damaged record is ignored. Records go after 60
-days.
+The record also keeps the time and the first words of what was sent (60 characters, on one
+line, cleaned), so the person can recognise which question a reply answers. Those words are
+shown to the person only, never to the model: a message can start by quoting someone else. This stays on
+the computer: it is not in the message. It is written before the push, so a fast reply never
+finds it missing, and a damaged record is ignored. Records go after 60 days.
 
 **3. A reply is held for the session that asked.** When a verified message carries `re: X`,
 `X` is in `sent.json`, and the reply comes from the person `X` was sent to:
@@ -39,7 +41,7 @@ days.
 | Where it is checked | What happens |
 |---|---|
 | In the session that asked (its hook, or its MCP inbox) | Delivered as usual. After the message, a line in the client's words: "bob says this answers your message …, which you sent from this session". The person sees "marked as a reply to what this session sent". |
-| In another Claude Code session, while that session may still be open | Not delivered there. The person sees, once: a message from bob, marked as an answer to something sent from another session (folder `billing`), waiting there; it shows on that session's next prompt, or read it here with `/relevo:inbox`. |
+| In another Claude Code session, while that session may still be open | Not delivered there. Each session the person types in says so once (since 0.6; before, only the first one did). The person sees: a message from bob that says it answers what you asked from `billing` at 15:01 ("Beto, ¿la tabla de facturas…"): waiting there. Claude is told who answered, from which folder and when the question was sent, never the reply's text nor the question's words (they may quote someone else), and asks whether to read it here with `/relevo:inbox` or leave it for that session. If a long message leaves no room for Claude's note within its 8000 characters, the person is still told, but Claude in that session is not; no message is ever put off for a note. |
 | Anywhere, once that session is gone | Delivered, with the same line, saying from which session and folder the question was sent. |
 | `/relevo:inbox`, or `relevo_inbox` through MCP | Always shows it: the person asked to read. The same line says where it belongs. |
 
@@ -78,6 +80,12 @@ id: it is in the message's delimiter. The confirmation dialog shows it ("Answers
 - **Always learn that a session ended.** If another hook holds the lock for more than 3
   seconds when a session closes, its end is not recorded; the hold then ends by the time
   limits above.
+- **Route when many messages wait at once.** With more than 5 waiting, the rest go to
+  `/relevo:inbox` before they are verified (as since 0.4), replies included: they are not
+  held or announced; `/relevo:inbox` shows them with the line saying what they answer.
+- **Announce forever.** One held reply is announced in at most 200 sessions, and at most 200
+  held replies are tracked; past that, the oldest are forgotten, and may be held and
+  announced again.
 - **Threads.** `re` points to one message; there is no thread id and no history view.
 - **Hide anything.** Every session of the same person can read every message with
   `/relevo:inbox`; holding is about where a message appears first, not about who may read
