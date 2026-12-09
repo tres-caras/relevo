@@ -48,7 +48,9 @@ so it does not depend on any one agent.
   sides. This is the main gap.
 - **An independent security review by a person.** The design and the code were reviewed by
   agents (Codex), several rounds; no human has audited it.
-- **Other platforms.** It was built and tested on macOS.
+- **Other platforms.** The suite and both conformance readers run on every push on Linux
+  (Ubuntu, Python 3.9 and 3.14) and macOS (`.github/workflows/tests.yml`), but it has only
+  been used on macOS.
 - **Model behavior in general.** The agent checks are single runs of a few scenarios with
   two models. Both passed. That shows those runs, not a property of the models.
 
@@ -65,8 +67,18 @@ Section 10 of the protocol lists them. In short:
 4. **Identity bound to accounts people already have**, as long as each receiver still
    decides whom it trusts.
 
+**Where to start: item 2.** It is the cheapest and closes the most direct risk, an agent
+talked into sending. With a conformant reader (the reference client will do), a pilot needs
+a send confirmation that shows the recipient, the level and the exact text, and that no
+allow rule can pre-approve (protocol, section 8). Item 1 is the change for the long run.
+
 A vendor that implements sections 3 to 6 natively still interoperates with everyone using
-Relevo on another agent, because the wire format is a file and an SSH signature.
+Relevo on another agent, because the wire format is a file and an SSH signature; to send,
+section 8 too. And the receiving profile (what reaches the model, what the agent must not
+do, the person's decision on each send) carries over to text from another person that
+reaches an agent by any channel, A2A and MCP included, given equivalent checks of who wrote
+it, for whom and in which context, until when, and whether it was seen before (protocol,
+the note at the top and section 12).
 
 ## A pilot, concretely
 

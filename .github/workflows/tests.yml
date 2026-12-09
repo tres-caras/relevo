@@ -1,9 +1,10 @@
-# The whole suite and both conformance readers, on every pull request and every push.
+# The whole suite and both conformance readers, on every pull request and every push to the default branch.
 # Actions are pinned by commit; the comment says which release that is.
 name: tests
 
 on:
   push:
+    branches: [main]   # branches with a pull request run through pull_request, once
   pull_request:
   workflow_dispatch:
 

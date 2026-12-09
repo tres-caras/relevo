@@ -269,7 +269,9 @@ approve beyond a git repository.
 
 ## What's next
 
-A message format bound to one mailbox, and faster delivery: [docs/format-v2.md](docs/format-v2.md).
+How format 2 was decided, with its reviews and the proposals not built:
+[docs/format-v2.md](docs/format-v2.md) (a design record; the protocol is
+[docs/protocol.md](docs/protocol.md)).
 Version 0.2 reads it (format 2 under `msg/`, the mailbox id, the doorbell). Version 0.3 also
 sends it, once your team sets `format: 2` in `.relevo/mailbox` through a reviewed pull request;
 until then it sends format 1. Polling and an opt-in wake are proposed and not implemented.
