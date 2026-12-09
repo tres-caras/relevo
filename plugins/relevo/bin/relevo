@@ -7,6 +7,7 @@ pinned. See docs/design.md: that file is the specification.
 Python 3.9+, standard library only. git and ssh-keygen must be on PATH.
 """
 import argparse
+import contextlib
 import base64
 import datetime as dt
 import fcntl
@@ -53,7 +54,7 @@ BODY_CAP = 7000                # characters per message, so one block always fit
 ALLOWED_PATH = ".relevo/allowed_signers"
 REVOKED_PATH = ".relevo/revoked_keys"
 MAILBOX_PATH = ".relevo/mailbox"
-RELEVO_VERSION = "0.2.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
+RELEVO_VERSION = "0.3.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
 
 # Format v2, read side (docs/format-v2.md). Sending stays v1 in this version.
 MSG_NS = "relevo-msg"          # the ssh-keygen namespace of a v2 signature, fixed forever
@@ -389,6 +390,7 @@ class Cfg:
             ps = d.get("poll_seconds", 60)
             assert type(ps) is int and 0 <= ps <= 86400
             assert "mailbox_id" not in d or isinstance(d["mailbox_id"], str)
+            assert type(d.get("sender_format", 1)) is int and d.get("sender_format", 1) in (1, 2)
         except Exception:
             raise Fail("%s is unreadable or invalid; run `relevo init` again" % self.path)
         return self
@@ -409,6 +411,12 @@ class Cfg:
     @property
     def min_format(self):
         return self.data.get("min_format", 1)
+
+    @property
+    def sender_format(self):
+        """The sender's floor (format-v2.md, section 5): the highest mailbox `format` this
+        client has seen. It never goes down."""
+        return self.data.get("sender_format", 1)
 
     @property
     def trigger(self):
@@ -1923,6 +1931,118 @@ def publish(cfg, make_files, message, attempts=5):
     raise Fail("could not push after %d attempts: %s" % (attempts, shown(last)))
 
 
+def sending_format(cfg, tip):
+    """The format to send in at `tip` (format-v2.md, section 5), as (format, what the mailbox
+    says or None). The mailbox's `format` and this client's floor decide; the higher wins.
+    Fails closed: a malformed `.relevo/mailbox` or a format this client can't write stops
+    sending, and format 2 needs the local mailbox pin, matching the mailbox's id. There is no
+    falling back to format 1."""
+    where = path_state(cfg.mailbox, tip, MAILBOX_PATH)
+    said, repo_id = None, None
+    if where != "absent":
+        text = read_blob(cfg.mailbox, tip, MAILBOX_PATH) if where[0] == "100644" else None
+        parsed = parse_mailbox_file(text)   # None too when it is not a regular file or too large
+        if parsed is None:
+            raise Fail("the mailbox's %s is malformed; not sending. Your team fixes it through a reviewed "
+                       "pull request (or update Relevo)." % MAILBOX_PATH)
+        repo_id, said = parsed
+        if said not in (1, 2):
+            raise Fail("the mailbox asks for message format %d, which this Relevo can't write: update "
+                       "Relevo" % said)
+    fmt = max(cfg.sender_format, said or 1)
+    if fmt == 2:
+        pin = cfg.mailbox_pin
+        if not pin:
+            raise Fail("this mailbox uses format 2 and you have no valid mailbox id pinned. Run `relevo trust` "
+                       "in a terminal (it asks for the id your team gave you), then send again.")
+        if repo_id is not None and repo_id != pin:
+            raise Fail("the mailbox now says id %s, but you pinned %s; not sending. If your team really "
+                       "changed it, run `relevo reset-mailbox-id` in a terminal." % (repo_id, pin))
+    return fmt, said
+
+
+@contextlib.contextmanager
+def config_lock(cfg):
+    """Every change to config.json happens under this lock (`relevo init` creates the file)."""
+    with open(str(cfg.home / "config.lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def update_config(cfg, **changes):
+    """Change some keys of config.json under its lock, re-reading the file first, so two
+    commands that change different keys never undo each other. `sender_format` and
+    `min_format` only go up here, whatever the caller read before."""
+    with config_lock(cfg):
+        data = json.loads(cfg.path.read_text())
+        for k, v in changes.items():
+            old = data.get(k)
+            if k in ("sender_format", "min_format") and type(old) is int:
+                v = max(v, old)
+            data[k] = v
+        atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
+    cfg.load()
+
+
+def decide_format(cfg, tip):
+    """One step under the config lock: read the floor and the pin as they are now, decide the
+    format against `tip`, and raise the floor to it. A send that decides after another one
+    raised the floor sees the raised floor. Returns (format, what the mailbox says, the pin
+    the decision was checked against): the message is built with that same pin."""
+    with config_lock(cfg):
+        cfg.load()
+        fmt, said = sending_format(cfg, tip)
+        if fmt > cfg.sender_format:
+            data = dict(cfg.data)
+            data["sender_format"] = fmt
+            atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
+            cfg.data = data
+        return fmt, said, cfg.mailbox_pin
+
+
+def sign_v2(cfg, data):
+    """`ssh-keygen -Y sign -n relevo-msg` over the exact bytes of the message file. The data
+    goes on stdin and the signature comes on stdout; ssh-keygen may ask for a passphrase on
+    the terminal, as git does when it signs the commit."""
+    key = cfg["signing_key"]
+    with tempfile.TemporaryDirectory() as td:
+        path = key
+        if key.startswith("key::"):
+            # git's literal public key, for a key held by the agent: ssh-keygen wants a file
+            path = os.path.join(td, "signing_key.pub")
+            with open(path, "w") as f:
+                f.write(key[5:] + "\n")
+        try:
+            p = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", MSG_NS, "-f", path], input=data,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Fail("could not sign the message with %s (%s)" % (key, e))
+    sig = p.stdout
+    if p.returncode != 0 or not sig.startswith(SSH_ARMOR):
+        raise Fail("could not sign the message with %s (%s)" % (key, p.stderr.decode("utf-8", "replace").strip()
+                                                                   or "ssh-keygen failed"))
+    if len(sig) > MAX_SIG_BYTES:
+        raise Fail("the signature is larger than %d bytes; use an ed25519 or ecdsa key" % MAX_SIG_BYTES)
+    return sig
+
+
+def message_file(fmt, cfg, to, mid, created, expires, level, body, pin=None):
+    """The bytes of one message file, and its path, in format 1 (`inbox/`) or 2 (`msg/`,
+    bound to `pin`, the mailbox id the format decision was checked against)."""
+    if fmt == 2:
+        text = "relevo: 2\nmailbox: %s\nfrom: %s\nto: %s\nid: %s\nexpires: %s\ncreated: %s\nlevel: %s\n---\n%s" % (
+            pin, cfg["me"], to, mid, iso(expires), iso(created), level, body)
+        path = "msg/%s/%s.md" % (to, mid)
+    else:
+        text = "---\nfrom: %s\nto: %s\nid: %s\ncreated: %s\nexpires: %s\nlevel: %s\n---\n%s" % (
+            cfg["me"], to, mid, iso(created), iso(expires), level, body)
+        path = "inbox/%s/%s.md" % (to, mid)
+    data = text.encode("utf-8")
+    if len(data) > MAX_FILE_BYTES:
+        raise Fail("the message is too long (%d bytes; the limit is %d with headers)" % (len(data), MAX_FILE_BYTES))
+    return path, text, data
+
+
 def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
     if level == "act":
         raise Fail("level 'act' does not exist in Relevo; use notify or suggest")
@@ -1948,22 +2068,43 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
     created = int(now_ts())
     mid = "%s-%s" % (dt.datetime.fromtimestamp(created, dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
                      secrets.token_hex(8))
-    text = "---\nfrom: %s\nto: %s\nid: %s\ncreated: %s\nexpires: %s\nlevel: %s\n---\n%s" % (
-        cfg["me"], to, mid, iso(created), iso(created + secs), level, body)
-    data = text.encode("utf-8")
-    if len(data) > MAX_FILE_BYTES:
-        raise Fail("the message is too long (%d bytes; the limit is %d with headers)" % (len(data), MAX_FILE_BYTES))
-    path = "inbox/%s/%s.md" % (to, mid)
+    message_file(1, cfg, to, mid, created, created + secs, level, body)   # the size check, before any fetch
     if dry_run:
-        print("Would send to %s (level %s), id %s:\n%s" % (to, level, mid, text))
+        # No fetch and nothing recorded: the format is the one the last fetched tip asks for.
+        try:
+            fmt, _ = sending_format(cfg, local_tip(cfg))
+        except Fail as e:
+            raise Fail("%s (dry run, against the last fetched mailbox)" % shown(e))
+        _, text, _ = message_file(fmt, cfg, to, mid, created, created + secs, level, body, cfg.mailbox_pin)
+        print("Would send to %s (level %s, format %d), id %s:\n%s" % (to, level, fmt, mid, text))
         return 0
     pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
     if to not in set(p for p, _, _ in pinned):
         eprint("warning: %s is not in your pinned signers; they may not be able to answer or be on the team" % to)
-    commit, tries = publish(cfg, lambda tip: {path: data}, "relevo: message %s to %s" % (mid, to))
+    built = {}
+
+    def make_files(tip):
+        fmt, said, pin = decide_format(cfg, tip)
+        if said is not None and said < fmt:
+            eprint("warning: the mailbox says format %d, but you already sent format %d; it never goes back"
+                   % (said, fmt))
+        key = (fmt, pin if fmt == 2 else None)   # a retry after a new pin builds and signs again
+        if key not in built:
+            path, _, data = message_file(fmt, cfg, to, mid, created, created + secs, level, body, pin)
+            files = {path: data}
+            if fmt == 2:
+                files[path[:-3] + ".sig"] = sign_v2(cfg, data)
+            built[key] = files
+        built["last"] = fmt
+        return built[key]
+
+    commit, tries = publish(cfg, make_files, "relevo: message %s to %s" % (mid, to))
     if tries > 1:
         eprint("note: the first push raced with another one; sent on attempt %d" % tries)
-    print("sent %s to %s (level %s), commit %s" % (mid, to, level, commit))
+    if built["last"] == 2:
+        print("sent %s to %s (level %s, format 2), commit %s" % (mid, to, level, commit))
+    else:
+        print("sent %s to %s (level %s), commit %s" % (mid, to, level, commit))
     return 0
 
 
@@ -2130,9 +2271,7 @@ def trust_mailbox_id(cfg, tip):
         print("warning: the mailbox now says id %s, but you pinned %s. Not accepted. If your team really "
               "changed it, run `relevo reset-mailbox-id`." % (parsed[0], pin))
         return 0
-    data = dict(cfg.data)
-    data["mailbox_id"] = ask_mailbox_id(cfg["remote"], parsed[0])
-    atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
+    update_config(cfg, mailbox_id=ask_mailbox_id(cfg["remote"], parsed[0]))
     print("Pinned mailbox id %s." % parsed[0])
     return 0
 
@@ -2152,9 +2291,7 @@ def cmd_reset_mailbox_id(args):
     print("Mailbox id:  %s" % parsed[0])
     print("Only the id changes. Revocations, the messages already seen and min_format stay. Format 2 "
           "messages signed for the old id will be rejected.")
-    data = dict(cfg.data)
-    data["mailbox_id"] = ask_mailbox_id(cfg["remote"], parsed[0])
-    atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
+    update_config(cfg, mailbox_id=ask_mailbox_id(cfg["remote"], parsed[0]))
     print("Pinned mailbox id %s." % parsed[0])
     return 0
 
@@ -2218,9 +2355,7 @@ def cmd_set(args):
         if not re.fullmatch(r"\d{1,4}", args.value) or not 15 <= int(args.value) <= 3600:
             raise Fail("poll_seconds must be a number from 15 to 3600")
         value = int(args.value)
-    data = dict(cfg.data)
-    data[args.key] = value
-    atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
+    update_config(cfg, **{args.key: value})
     print("%s = %s" % (args.key, value))
     return 0
 
@@ -2312,6 +2447,16 @@ def cmd_status(args):
             print("WARNING:    the mailbox now says id %s; not accepted (see `relevo reset-mailbox-id`)" % parsed[0])
         elif parsed and not pin:
             print("            the mailbox has an id: run `relevo trust` in a terminal to pin it")
+        try:
+            fmt, said = sending_format(cfg, tip)
+            note = ""
+            if said is not None and said < fmt:
+                note = " (WARNING: the mailbox says format %d; you keep sending %d, it never goes back)" % (said, fmt)
+            print("sending:    format %d%s" % (fmt, note))
+        except GitError:
+            raise
+        except Fail as e:
+            print("sending:    BLOCKED: %s" % shown(e))
         added = [e for e in current if e not in pinned]
         removed = [e for e in pinned if e not in current]
         if added or removed or invalid or conflicts:

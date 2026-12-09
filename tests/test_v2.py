@@ -459,10 +459,11 @@ class TestMailboxId(World2):
 OLD_COMMIT = "5eed6e6"   # main when this was written: the 0.1.1 plugin
 
 
-def old_binary(dest):
-    """The real 0.1.1 binary, from the repository history. None when there is no history."""
+def old_binary(dest, commit=OLD_COMMIT):
+    """A released binary (0.1.1 by default), from the repository history. None when there is
+    no history."""
     repo = Path(CLI).resolve().parent.parent.parent.parent
-    p = subprocess.run(["git", "-C", str(repo), "show", OLD_COMMIT + ":plugins/relevo/bin/relevo"],
+    p = subprocess.run(["git", "-C", str(repo), "show", commit + ":plugins/relevo/bin/relevo"],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p.returncode != 0:
         return None
