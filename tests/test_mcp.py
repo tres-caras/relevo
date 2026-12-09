@@ -368,17 +368,20 @@ class McpServerTest(World2):
         self.assertEqual(self.msg_files("bob"), [])     # and the accept that came after is ignored
 
     def test_mcp_19e_a_ping_during_the_wait_is_answered_at_once(self):
-        import time
         def answer(m, rid):
             return [{"jsonrpc": "2.0", "id": 905, "method": "tools/call",
                      "params": {"name": "relevo_status", "arguments": {}}},
-                    {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}}]
+                    {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}},
+                    {"jsonrpc": "2.0", "id": 950, "method": "ping"}]
         c = self.client("alice", answer=answer)
         out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
         self.assertIn("did not confirm", out)
-        t = time.monotonic()
-        self.assertEqual(c.call("ping", {})["result"], {})   # sent while 905 waits its half second
-        self.assertLess(time.monotonic() - t, 0.4)
+        order = []
+        while len(order) < 2:
+            msg = json.loads(c.readline(30))
+            if msg.get("id") in (905, 950):
+                order.append(msg["id"])
+        self.assertEqual(order, [950, 905])   # the ping does not wait behind the queued call
 
     def test_mcp_19f_a_queued_call_does_not_run_after_the_host_goes_away(self):
         def answer(m, rid):
