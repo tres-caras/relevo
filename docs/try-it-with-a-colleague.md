@@ -3,9 +3,12 @@
 About 20 minutes for two people. In this guide they are Alice and Bob; use your own short
 lowercase names (letters, digits, `.`, `_`, `-`).
 
-You need git 2.34 or later, Python 3.9 or later, and Claude Code with plugins. Everyone
-needs Relevo 0.3.0 or later: this guide sets the mailbox up in message format 2, which binds
-every message to this one mailbox ([format-v2.md](format-v2.md)).
+You need git 2.34 or later, Python 3.9 or later, and an agent: Claude Code with plugins, or
+Codex, Cursor or another agent that speaks MCP. The two of you don't need the same one: a
+message sent from Claude Code is read in Codex and the other way around. Everyone needs
+Relevo 0.3.0 or later (0.4.0 for Codex, Cursor and other MCP agents): this guide sets the
+mailbox up in message format 2, which binds every message to this one mailbox
+([format-v2.md](format-v2.md)).
 
 ## 1. Each person: make a signing key
 
@@ -135,9 +138,28 @@ out of its writable paths. If you run Claude Code with permissions bypassed, sen
 message first and check that you are asked before it goes out (with Claude Code 2.1.235 it
 asks, but that isn't documented behaviour).
 
+### 5b. If you use Codex, Cursor or another MCP agent instead
+
+Skip the plugin and add Relevo's MCP server ([mcp.md](mcp.md)). For Codex, in
+`~/.codex/config.toml`:
+
+```toml
+[mcp_servers.relevo]
+command = "python3"
+args = ["/Users/you/relevo/mcp/relevo_mcp.py"]   # where you cloned it in step 2
+```
+
+Keep `~/.relevo` and `~/.ssh` out of the agent's writable paths (Codex: don't add them with
+`--add-dir`). There is no hook in Codex, so messages don't show up by themselves: ask your
+agent "did anything arrive through Relevo?" and it reads them with `relevo_inbox`. To send,
+ask it to send a message; Codex shows you a dialog with the exact recipient, level and text,
+and nothing leaves until you choose "True". In `codex exec`, with no one to answer the
+dialog, nothing is sent.
+
 ## 6. Send and receive
 
-Alice, in a Claude Code session:
+Alice, in a Claude Code session (with Codex: "send bob a notify through Relevo: Hi Bob...",
+then accept the dialog):
 
 ```
 /relevo:send bob notify Hi Bob, this is my first Relevo message.
