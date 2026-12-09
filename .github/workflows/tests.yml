@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0   # the compatibility tests run released binaries from the history
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with:
           python-version: ${{ matrix.python }}
@@ -47,7 +48,11 @@ jobs:
           ssh -V
       - name: Suite
         working-directory: tests
-        run: python -m unittest discover -s .
+        shell: bash
+        run: |
+          python -m unittest discover -s . 2>&1 | tee "$RUNNER_TEMP/suite.log"
+          # A skipped test here is a test that did not run (no history, a missing tool): fail.
+          if grep -q "skipped=" "$RUNNER_TEMP/suite.log"; then echo "tests were skipped"; exit 1; fi
       - name: Conformance, reference reader
         run: python conformance/run.py -- python conformance/adapters/reference.py
       - name: Conformance, independent reader

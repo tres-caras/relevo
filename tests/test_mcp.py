@@ -29,6 +29,7 @@ class Client:
         self.answer_ends_call = answer_ends_call
         self.elicited = []
         self.notes = []       # notifications from the server
+        self.stray = []       # responses to calls other than the one being waited for
         caps = {"elicitation": {}} if elicitation else {}
         r = self.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": caps,
                                      "clientInfo": {"name": "test", "version": "0"}})
@@ -72,6 +73,8 @@ class Client:
                         if isinstance(obj, float):
                             import time
                             time.sleep(obj)   # a host that sends its next message a moment later
+                        elif obj == "close":
+                            self.p.stdin.close()   # a host that goes away
                         else:
                             self.write(obj)
                     if self.answer_ends_call:
@@ -87,6 +90,8 @@ class Client:
                 continue
             if msg.get("id") == rid:
                 return msg
+            if "method" not in msg:
+                self.stray.append(msg)
 
     def tool(self, name, **args):
         r = self.call("tools/call", {"name": name, "arguments": args})
@@ -307,8 +312,11 @@ class McpServerTest(World2):
         c = self.client("alice", answer=answer)
         out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
         self.assertIn("did not confirm", out)
+        import time
+        time.sleep(1.0)   # past the half second the queued call may wait
         self.assertEqual(c.call("ping", {})["result"], {})
         self.assertEqual(len(c.elicited), 1)
+        self.assertNotIn(901, [m.get("id") for m in c.stray])   # a cancelled call gets no answer
         self.assertEqual(self.msg_files("bob"), [])
 
     @staticmethod
@@ -327,8 +335,11 @@ class McpServerTest(World2):
         c = self.client("alice", answer=answer)
         out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
         self.assertIn("did not confirm", out)
+        import time
+        time.sleep(1.0)   # past the half second the queued call may wait
         self.assertEqual(c.call("ping", {})["result"], {})
         self.assertEqual(len(c.elicited), 1)          # no second dialog
+        self.assertNotIn(903, [m.get("id") for m in c.stray])   # a cancelled call gets no answer
         self.assertEqual(self.msg_files("bob"), [])
 
     def test_mcp_19d_a_cancel_after_the_queued_dialog_opened_closes_it_and_sends_nothing(self):
@@ -344,10 +355,50 @@ class McpServerTest(World2):
         c = self.client("alice", answer=answer)
         out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
         self.assertIn("did not confirm", out)
-        self.assertEqual(c.call("ping", {})["result"], {})
+        import time
+        for _ in range(100):   # until B's dialog has opened (after its half second)
+            c.call("ping", {})
+            if len(c.elicited) == 2:
+                break
+            time.sleep(0.05)
+        self.assertEqual(c.call("ping", {})["result"], {})   # the withdrawal comes before this
         self.assertEqual(len(c.elicited), 2)
         self.assertIn(opened[1], self.withdrawn(c))    # B's dialog is withdrawn
+        self.assertNotIn(904, [m.get("id") for m in c.stray])   # a cancelled call gets no answer
         self.assertEqual(self.msg_files("bob"), [])     # and the accept that came after is ignored
+
+    def test_mcp_19e_a_ping_during_the_wait_is_answered_at_once(self):
+        import time
+        def answer(m, rid):
+            return [{"jsonrpc": "2.0", "id": 905, "method": "tools/call",
+                     "params": {"name": "relevo_status", "arguments": {}}},
+                    {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}}]
+        c = self.client("alice", answer=answer)
+        out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
+        self.assertIn("did not confirm", out)
+        t = time.monotonic()
+        self.assertEqual(c.call("ping", {})["result"], {})   # sent while 905 waits its half second
+        self.assertLess(time.monotonic() - t, 0.4)
+
+    def test_mcp_19f_a_queued_call_does_not_run_after_the_host_goes_away(self):
+        def answer(m, rid):
+            return [{"jsonrpc": "2.0", "id": 906, "method": "tools/call",
+                     "params": {"name": "relevo_send", "arguments": {"to": "bob", "level": "notify", "body": "B\n"}}},
+                    {"jsonrpc": "2.0", "id": m["id"], "result": {"action": "decline"}},
+                    "close"]
+        c = self.client("alice", answer=answer)
+        out, _ = c.tool("relevo_send", to="bob", level="notify", body="A\n")
+        self.assertIn("did not confirm", out)
+        rest = b""
+        while True:
+            line = c.readline(30)
+            if not line:
+                break
+            rest += line
+        self.assertNotIn(b"elicitation/create", rest)   # B never asked
+        self.assertNotIn(b'"id": 906', rest)
+        self.assertEqual(c.p.wait(timeout=10), 0)
+        self.assertEqual(self.msg_files("bob"), [])
 
     def test_mcp_20_inbox_text_is_returned_exactly(self):
         a = self.client("alice", answer={"action": "accept", "content": {"send": True}})

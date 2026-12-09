@@ -163,6 +163,9 @@ class Peer:
                 if isinstance(rid_, (str, int)):
                     self.cancelled.add(rid_)
                 continue
+            if msg.get("method") == "ping" and "id" in msg:
+                self.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})   # never kept waiting
+                continue
             if "method" in msg:
                 self.queue.append(msg)
 
@@ -322,13 +325,16 @@ def main():
         msg = peer.read()
         if msg is None:
             return
+        queued = peer.from_queue   # it waited behind another call's dialog
         method, mid = msg.get("method"), msg.get("id")
         if method is None:
             continue   # a stray response
         if mid is None:
             continue   # notifications (initialized, cancelled): nothing to do
         if method == "tools/call":
-            peer.take_cancellations(mid, QUEUED_GRACE if peer.from_queue else 0.0)
+            peer.take_cancellations(mid, QUEUED_GRACE if queued else 0.0)
+        if queued and peer.eof:
+            continue   # the host closed the connection while this call waited: nobody reads it
         if isinstance(mid, (str, int)) and mid in peer.cancelled:
             peer.cancelled.discard(mid)
             continue   # cancelled while it waited behind another call's dialog: never run

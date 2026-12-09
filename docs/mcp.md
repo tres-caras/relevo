@@ -55,7 +55,9 @@ may not have gone out and not to send it again until the person has looked at th
 A queued call that the host cancels while another call's dialog is open never runs. A call
 that waited behind a dialog also waits half a second more before it runs, so a cancellation
 the host sends just after answering that dialog, as a separate write, is still seen; one that
-comes later stops the call at its own dialog, which the server then withdraws (since 0.6.1).
+comes later stops the call at its own dialog, which the server then withdraws (since 0.6.1). A ping
+is answered at once, during that wait too, and a queued call does not run once the host has
+closed the connection.
 
 What MCP can't do: tell the agent that a message arrived. Claude Code's plugin delivers new
 messages when a session starts and on each prompt; through MCP the person asks ("did
