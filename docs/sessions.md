@@ -25,26 +25,34 @@ of the working folder. The session is:
 
 | Agent | Session id |
 |---|---|
-| Claude Code | `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the commands a session runs (the same id its hooks get) |
-| Codex, Cursor, any MCP host | the MCP server's own id (`mcp-…`, one server per agent session), passed as `RELEVO_SESSION` |
+| Claude Code | `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the commands a session runs (the same id its hooks get). The MCP server, when Claude Code starts it, uses the same id |
+| Codex, Cursor, any other MCP host | the MCP server's own id (`mcp-…`, one server per agent session), passed as `RELEVO_SESSION` |
 | A terminal | none |
 
-This stays on the computer: it is not in the message. Records go after 60 days.
+This stays on the computer: it is not in the message. It is written before the push, so a
+fast reply never finds it missing, and a damaged record is ignored. Records go after 60
+days.
 
 **3. A reply is held for the session that asked.** When a verified message carries `re: X`,
 `X` is in `sent.json`, and the reply comes from the person `X` was sent to:
 
 | Where it is checked | What happens |
 |---|---|
-| In the session that asked (its hook, or its MCP inbox) | Delivered as usual. After the message, a line says which message it answers. The person sees "a reply to what this session sent". |
-| In another Claude Code session, while that session may still be open | Not delivered there. The person sees, once: a reply from bob is waiting for the session that asked (folder `billing`); it shows there on its next prompt, or read it here with `/relevo:inbox`. |
-| Anywhere, once that session is gone | Delivered, with a line saying which message it answers and from which session and folder. |
+| In the session that asked (its hook, or its MCP inbox) | Delivered as usual. After the message, a line in the client's words: "bob says this answers your message …, which you sent from this session". The person sees "marked as a reply to what this session sent". |
+| In another Claude Code session, while that session may still be open | Not delivered there. The person sees, once: a message from bob, marked as an answer to something sent from another session (folder `billing`), waiting there; it shows on that session's next prompt, or read it here with `/relevo:inbox`. |
+| Anywhere, once that session is gone | Delivered, with the same line, saying from which session and folder the question was sent. |
 | `/relevo:inbox`, or `relevo_inbox` through MCP | Always shows it: the person asked to read. The same line says where it belongs. |
 
 A session "may still be open" while its hooks ran in the last 2 hours (or it sent `X` in
-that time), it has not ended (the plugin's `SessionEnd` hook records that), and the reply
-has waited less than 30 minutes. These limits only decide where a message appears first;
-after them, nothing is held.
+that time) and it has not ended (the plugin's `SessionEnd` hook records that; it waits up
+to 3 seconds for another hook to finish). A reply is held at most 30 minutes, and never
+into the last 30 minutes before it expires, so it can't expire unseen. These limits only
+decide where a message appears first; after them, nothing is held. Held replies don't use
+up the 5 messages a prompt can show: the ones for this session still arrive.
+
+`re` is the sender's claim. Bob can put the id of any message Alice sent him: the most
+that does is choose which of Alice's sessions shows his message first. That is why the
+client says "bob says this answers", never "this answers".
 
 A message without `re`, a reply to something sent from a terminal, and a reply from
 someone other than the person asked are delivered as before: to the first session that

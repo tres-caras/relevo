@@ -261,8 +261,10 @@ When the client hands accepted messages to a model, it MUST:
    (U+200B–U+200D, U+2060, U+FEFF), U+2028, U+2029 and Unicode tag characters
    (U+E0000–U+E007F).
 5. **Bound the amount**: at most 5 messages and 8000 characters at a time in anything the
-   model receives without its person asking (a hook, a background check), and at most 7000
-   characters per body (longer ones are cut, with a line saying so). The rest wait, and
+   model receives without its person asking (a hook, a background check), counted as
+   rendered (the client's own text, delimiters and notes included), and at most 7000
+   characters per body (longer ones are cut, with a line saying so). A single message is
+   always shown whole, even when its delimiter and notes take it a little past 8000. The rest wait, and
    the person and the model are told how many.
 6. **Leave reading to the person.** A message counts as read only once its text was
    written out where the person can see it. Fetching in the background MUST NOT mark
@@ -305,8 +307,10 @@ An agent host (the program around the model) that integrates Relevo:
   (the reference clients require a terminal).
 - MAY route a reply (a message whose `re` names a message its person sent) to the session
   it was sent from, showing it there first and only telling the person about it elsewhere,
-  for a bounded time. It MUST still let the person read it from any session, and MUST only
-  do this for a reply from the person the original message went to.
+  for a bounded time. It MUST still let the person read it from any session, MUST only do
+  this for a reply from the person the original message went to, MUST NOT hold a message
+  so long that it could expire unseen, and MUST present the link as the sender's claim
+  ("bob says this answers…"), never as a fact the client checked.
 
 ## 8. Sending
 

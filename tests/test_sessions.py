@@ -72,15 +72,16 @@ class Sessions(World2):
         asked, reply = self.ask_and_answer()
         other = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
         self.assertNotIn("the answer is 42", json.dumps(other))
-        self.assertIn("waiting for the session that asked (folder billing)", other["systemMessage"])
+        self.assertIn("marked as an answer to something sent from another session (folder billing), waiting there",
+                      other["systemMessage"])
         again = self.hook_in("alice", "S2", "web", "UserPromptSubmit")    # told once, not on every prompt
-        self.assertNotIn("waiting for the session", json.dumps(again))
+        self.assertNotIn("waiting there", json.dumps(again))
         mine = self.hook_in("alice", "S1", "billing", "UserPromptSubmit")
         ctx = self.context(mine)
         self.assertIn("the answer is 42", ctx)
         self.assertIn('re="%s"' % asked, ctx)
-        self.assertIn("(It answers your message %s to bob, sent from this session.)" % asked, ctx)
-        self.assertIn("a reply to what this session sent", mine["systemMessage"])
+        self.assertIn("(bob says this answers your message %s, which you sent from this session.)" % asked, ctx)
+        self.assertIn("marked as a reply to what this session sent", mine["systemMessage"])
         self.assertNotIn("the answer is 42", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
 
     def test_s02_once_that_session_ends_any_session_shows_it(self):
@@ -140,7 +141,7 @@ class Sessions(World2):
         self.assertEqual(rc, 0, err)
         ctx = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
         self.assertIn("carol butts in", ctx)
-        self.assertNotIn("It answers", ctx)
+        self.assertNotIn("says this answers", ctx)
 
     def test_s08_the_mcp_session_id_counts_too(self):
         self.hook_in("alice", "S2", "web")
@@ -169,6 +170,124 @@ class Sessions(World2):
         self.assertIn("sent from a terminal, in the folder plain", ctx)
 
 
+    # ---- after the review of 0.5 (docs/sessions.md)
+
+    def test_s13_a_reply_that_would_expire_while_waiting_is_not_held(self):
+        from datetime import datetime, timedelta, timezone
+        self.hook_in("alice", "S1", "billing")
+        self.hook_in("alice", "S2", "web")
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1", cwd="billing",
+                                   input=b"quick?\n")
+        asked = self.sent_id(out)
+        self.put2("bob", "alice", "bob", body="short-lived answer\n", extra_head="re: %s\n" % asked,
+                  expires=datetime.now(timezone.utc) + timedelta(minutes=20))
+        self.assertIn("short-lived answer", self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+
+    def test_s14_replies_held_for_others_do_not_crowd_out_the_one_for_this_session(self):
+        self.hook_in("alice", "S1", "billing")
+        self.hook_in("alice", "S2", "web")
+        for i in range(6):   # six questions from S1, answered: all held for S1
+            rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1",
+                                       cwd="billing", input=b"q%d\n" % i)
+            self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", self.sent_id(out)],
+                        input=b"for S1 number %d\n" % i)
+        rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S2", cwd="web",
+                                   input=b"from web\n")
+        self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", self.sent_id(out)],
+                    input=b"for S2\n")
+        got = ""
+        for _ in range(3):
+            got += json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertIn("for S2", got)
+        self.assertNotIn("for S1 number", got)
+        state = json.loads((self.tmp / "alice" / "state.json").read_text())
+        self.assertEqual(state.get("for_inbox"), [])   # nothing pushed aside for /relevo:inbox
+        got = ""
+        for _ in range(3):
+            got += json.dumps(self.hook_in("alice", "S1", "billing", "UserPromptSubmit"))
+        self.assertEqual(sorted(set(re.findall(r"for S1 number \d", got))),
+                         ["for S1 number %d" % i for i in range(6)])
+
+    def test_s15_the_session_that_asked_gets_it_inside_the_poll_window(self):
+        cfg = self.tmp / "alice" / "config.json"
+        d = json.loads(cfg.read_text())
+        d["poll_seconds"] = 3600
+        cfg.write_text(json.dumps(d))
+        asked, reply = self.ask_and_answer()
+        st = self.tmp / "alice" / "state.json"
+        state = json.loads(st.read_text())
+        state["last_attempt"] = 0    # S2's prompt fetches; S1's next prompt is inside the window
+        st.write_text(json.dumps(state))
+        other = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        self.assertNotIn("the answer is 42", json.dumps(other))
+        self.assertIn("waiting there", other["systemMessage"])   # it did fetch, and held it
+        self.assertIn("the answer is 42", self.context(self.hook_in("alice", "S1", "billing", "UserPromptSubmit")))
+
+    def test_s16_notice_delivery_holds_the_same_way(self):
+        cfg = self.tmp / "alice" / "config.json"
+        d = json.loads(cfg.read_text())
+        d["delivery"] = "notice"
+        cfg.write_text(json.dumps(d))
+        asked, reply = self.ask_and_answer()
+        other = json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
+        self.assertNotIn(reply, other)
+        self.assertIn("waiting there", other)
+        mine = self.context(self.hook_in("alice", "S1", "billing", "UserPromptSubmit"))
+        self.assertIn('id="%s"' % reply, mine)
+        self.assertNotIn("the answer is 42", mine)   # notice: the text waits for /relevo:inbox
+
+    def test_s17_a_damaged_sent_record_never_stops_delivery(self):
+        asked, reply = self.ask_and_answer()
+        sent = self.tmp / "alice" / "sent.json"
+        d = json.loads(sent.read_text())
+        d[asked]["at"] = "yesterday"
+        sent.write_text(json.dumps(d))
+        self.assertIn("the answer is 42", self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+        rc, out, err = self.run_in("alice", ["inbox"], sid="S2", cwd="web")
+        self.assertEqual(rc, 0, err)
+
+    def test_s18_session_end_waits_briefly_for_the_lock(self):
+        import fcntl
+        import threading
+        asked, reply = self.ask_and_answer()
+        fh = open(str(self.tmp / "alice" / "state.lock"), "a")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        threading.Timer(1.0, fh.close).start()   # another hook, done in a second
+        self.hook_in("alice", "S1", "billing", "SessionEnd")
+        state = json.loads((self.tmp / "alice" / "state.json").read_text())
+        self.assertTrue(state["sessions"]["S1"].get("ended"))
+
+    def test_s19_two_long_replies_stay_within_the_context_limit(self):
+        self.hook_in("alice", "S1", "billing")
+        ids = []
+        for body in (b"A" * 7000 + b"\n", b"B" * 399 + b"\n"):   # an estimate of 8000 exactly
+            rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1",
+                                       cwd="billing", input=b"q\n")
+            self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", self.sent_id(out)], input=body)
+        first = self.context(self.hook_in("alice", "S1", "billing", "UserPromptSubmit"))
+        second = self.context(self.hook_in("alice", "S1", "billing", "UserPromptSubmit"))
+        for ctx in (first, second):   # never both at once; one long block alone may pass by its notes
+            self.assertEqual(("AAAA" in ctx) + ("BBBB" in ctx), 1, ctx[:200])
+            self.assertLessEqual(len(ctx), 8000 if "BBBB" in ctx else 8300)
+
+    def test_s20_the_hold_is_not_restarted_and_the_person_is_told_once(self):
+        asked, reply = self.ask_and_answer()
+        self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        st = self.tmp / "alice" / "state.json"
+        state = json.loads(st.read_text())
+        first = dict(state["routing"])
+        self.assertEqual(state["routing_told"], sorted(first))
+        state["backlog"] = False
+        state["last_attempt"] = 0
+        st.write_text(json.dumps(state))
+        later = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
+        state = json.loads(st.read_text())
+        self.assertEqual(state["routing"], first)       # same start: the 30 minutes don't begin again
+        self.assertNotIn("waiting there", json.dumps(later))
+        self.assertEqual(state["routing_told"], sorted(first))   # still known as told while it waits
+        self.assertNotIn("waiting there", json.dumps(self.hook_in("alice", "S2", "web", "UserPromptSubmit")))
+
+
 class SessionsFormat1(World2):
     def test_s11_format_1_sends_without_re(self):
         p = subprocess.run([CLI, "send", "--to", "alice", "--level", "notify", "--re",
@@ -176,6 +295,10 @@ class SessionsFormat1(World2):
                            stderr=subprocess.PIPE, env=self.env("bob"))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn(b"format 1 can't say which message this answers", p.stderr)
+        sent = re.search(rb"sent (\S+)", p.stdout).group(1).decode()
+        files = self.git(self.remote, "ls-tree", "-r", "--name-only", "main")
+        path = [f for f in files.split() if sent in f][0]
+        self.assertNotIn("re:", self.git(self.remote, "show", "main:" + path))   # on the wire, too
 
 
 class ReParsing(World2):

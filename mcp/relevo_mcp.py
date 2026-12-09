@@ -82,7 +82,10 @@ TOOLS = [
 CANCELLED = object()   # the tool call was cancelled by the client: send no response
 # This server runs once per agent session (Codex, Cursor...). Its sends and reads carry this
 # id, so a reply to something sent from here is labelled for this session (docs/sessions.md).
-SESSION = "mcp-" + secrets.token_hex(8)
+# Inside Claude Code it takes the session's own id, so the plugin's hooks of that session
+# recognise what was sent from here.
+_host = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+SESSION = _host if re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", _host, re.ASCII) else "mcp-" + secrets.token_hex(8)
 ID_RE = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{16}", re.ASCII)
 
 
