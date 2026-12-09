@@ -391,61 +391,28 @@ class Sessions(World2):
         self.assertEqual(state["routing"], {"m2:" + reply: int(state["sessions"]["S1"]["at"]) - 60})   # same hold
         self.assertEqual(state["routing_told"], ["m2:" + reply])   # 0.5's own key is left as it was
 
-    def test_s29_with_no_room_beside_a_long_message_the_note_goes_first(self):
+    def test_s29_with_no_room_beside_a_long_message_only_the_person_is_told(self):
         asked, reply = self.ask_and_answer()
         self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"L" * 7000 + b"\n")
-        self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"M" * 7000 + b"\n")
-        first = self.hook_in("alice", "S2", "web", "UserPromptSubmit")   # the note first, whatever waits
+        first = self.hook_in("alice", "S2", "web", "UserPromptSubmit")
         ctx = self.context(first)
-        self.assertIn("waiting for another of your user's sessions", ctx)
-        self.assertIn("waiting there", first["systemMessage"])
-        self.assertNotIn("LLLL", ctx)
-        self.assertNotIn("MMMM", ctx)
-        self.assertIn("2 more messages waiting", first["systemMessage"])
-        got = ""
-        for _ in range(2):   # then the long ones, one per prompt, each within the limit
-            ctx = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
-            self.assertLessEqual(len(ctx), 8000)
-            self.assertNotIn("waiting for another", ctx)
-            got += ctx
-        self.assertIn("LLLL", got)
-        self.assertIn("MMMM", got)
+        self.assertIn("LLLL", ctx)                     # never put off for the note
+        self.assertLessEqual(len(ctx), 8000)
+        self.assertNotIn("waiting for another of your user's sessions", ctx)
+        self.assertIn("waiting there", first["systemMessage"])   # the person is told at once
 
-    def test_s31_a_long_message_waits_for_a_note_only_once_and_never_into_the_inbox(self):
+    def test_s31_with_many_waiting_the_long_one_still_shows_and_the_person_is_told(self):
         import time
         self.hook_in("alice", "S3", "docs")
-        self.hook_in("alice", "S4", "notes")
         asked, reply = self.ask_and_answer()
         self.hook_in("alice", "S2", "web", "UserPromptSubmit")   # S2 holds it: an active hold
         self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"L" * 7000 + b"\n")
         time.sleep(1.1)   # ids are per second: the long one is the oldest
         for i in range(6):
             self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"short %d\n" % i)
-        first = self.context(self.hook_in("alice", "S3", "docs", "UserPromptSubmit"))
-        self.assertIn("LLLL", first)                  # more than 5 wait: the long one is not sent away
-        self.assertNotIn("waiting for another of your user's sessions", first)
-        self.assertIn("waiting for another of your user's sessions",
-                      self.context(self.hook_in("alice", "S3", "docs", "UserPromptSubmit")))
-
-    def test_s32_a_new_note_does_not_hold_back_the_same_message_twice(self):
-        self.hook_in("alice", "S1", "billing")
-        self.hook_in("alice", "S2", "web")
-        asked = []
-        for q in (b"q1\n", b"q2\n"):
-            rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1",
-                                       cwd="billing", input=q)
-            asked.append(self.sent_id(out))
-        self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", asked[0]], input=b"a1\n")
-        self.run_in("bob", ["send", "--to", "alice", "--level", "notify"], input=b"L" * 7000 + b"\n")
-        first = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
-        self.assertIn("waiting for another of your user's sessions", first)
-        self.assertNotIn("LLLL", first)               # waited once, for the note
-        self.run_in("bob", ["send", "--to", "alice", "--level", "notify", "--re", asked[1]], input=b"a2\n")
-        second = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
-        self.assertIn("LLLL", second)                 # not twice: the new note waits instead
-        self.assertNotIn("waiting for another of your user's sessions", second)
-        third = self.context(self.hook_in("alice", "S2", "web", "UserPromptSubmit"))
-        self.assertIn("waiting for another of your user's sessions", third)
+        first = self.hook_in("alice", "S3", "docs", "UserPromptSubmit")
+        self.assertIn("LLLL", self.context(first))
+        self.assertIn("waiting there", first["systemMessage"])
 
     def test_s30_a_reply_stops_being_announced_after_the_cap(self):
         asked, reply = self.ask_and_answer()
