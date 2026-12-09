@@ -54,11 +54,12 @@ BODY_CAP = 7000                # characters per message, so one block always fit
 ALLOWED_PATH = ".relevo/allowed_signers"
 REVOKED_PATH = ".relevo/revoked_keys"
 MAILBOX_PATH = ".relevo/mailbox"
-RELEVO_VERSION = "0.3.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
+RELEVO_VERSION = "0.4.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
 
 # Format v2, read side (docs/format-v2.md). Sending stays v1 in this version.
 MSG_NS = "relevo-msg"          # the ssh-keygen namespace of a v2 signature, fixed forever
 MAX_SIG_BYTES = 8192
+MAX_RECIPIENTS = 20            # people per send; 1:n is n signed messages in one commit
 MAILBOX_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 V2_NEW_PER_CHECK = 200         # new msg/ candidates started per check
 SEEN_CAP = 10000               # decision records kept for msg/ files no longer delivered
@@ -942,7 +943,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     if not cfg.revoked.is_file():
         res.blocked = "local revocation list %s is missing; nothing delivered (fail closed)" % cfg.revoked
         return res
-    local, bad = parse_revoked(cfg.revoked.read_text())
+    local, bad = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace"))
     if bad:
         res.blocked = "local revocation list has an invalid line; nothing delivered"
         return res
@@ -976,7 +977,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     if not cfg.pinned.is_file():
         res.blocked = "pinned signers file is missing; nothing delivered (run `relevo init` again)"
         return res
-    pinned, _, bad_pin = parse_signers(cfg.pinned.read_text())
+    pinned, _, bad_pin = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace"))
     if bad_pin:
         res.blocked = "pinned signers file has an invalid line; nothing delivered (run `relevo init` again)"
         return res
@@ -1073,8 +1074,8 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         inputs = decision_digest(files, trust, RELEVO_VERSION)
         rec = state["seen"].get(key)
         recheck = False
-        if rec and rec["status"] == "accepted" and rec.get("read"):
-            continue   # read: never shown again, whatever the bytes are now
+        if only is None and rec and rec["status"] == "accepted" and rec.get("read"):
+            continue   # read: never shown again, whatever the bytes are now (`show` re-reads it)
         if ctx.pin is None:
             nopin += 1
             continue
@@ -1671,6 +1672,11 @@ def hook_run(cfg, event, start=None):
         if shown:
             parts.append("new message from " + summarize_senders(shown) if len(shown) == 1
                          else "%d new messages from %s" % (len(shown), summarize_senders(shown)))
+            if event == "SessionStart" and not notice:
+                # Claude has the text, but a session start is not a turn: nothing is said
+                # until the person writes. Without this, it looks as if nothing arrived.
+                parts.append("Claude tells you what it says on your first prompt "
+                             "(for example: what arrived?)")
         reminded = overflow
         if overflow:
             parts.append("up to %d more message%s waiting: read them with /relevo:inbox (%d at a time)"
@@ -1911,14 +1917,34 @@ def build_commit(cfg, tip, files, message):
             raise Fail("could not sign the commit with %s (%s)" % (key, shown(e)))
 
 
+def landed(cfg, tip, files):
+    """The commit that added `files` when every one of them is already at `tip`, byte for
+    byte (a push whose answer was lost had in fact gone through); otherwise None."""
+    for path, data in files.items():
+        out = run_git(["ls-tree", "-z", tip, "--", path], git_dir=cfg.mailbox)
+        meta = out.split("\t", 1)[0].split() if out.strip("\0") else []
+        want = run_git(["hash-object", "--stdin"], git_dir=cfg.mailbox, input=data).strip()
+        if len(meta) != 3 or meta[0] != "100644" or meta[2] != want:
+            return None
+    if not files:
+        return None
+    found = run_git(["log", "-1", "--format=%H", tip, "--", sorted(files)[0]], git_dir=cfg.mailbox).strip()
+    return found or tip
+
+
 def publish(cfg, make_files, message, attempts=5):
     """fetch -> build one signed commit -> push; on a rejected push, fetch and rebuild.
     The wait grows with each attempt, with jitter: against a hosted git server one attempt
-    takes seconds, and writers that retry in step keep colliding."""
+    takes seconds, and writers that retry in step keep colliding. Before a retry, if what
+    the last attempt pushed is already in the mailbox, it is not pushed again."""
     last = None
+    files = None
     for n in range(1, attempts + 1):
         try:
             tip = fetch_tip(cfg, timeout=30)
+            done = landed(cfg, tip, files) if files is not None else None
+            if done:
+                return done, n - 1
             files = make_files(tip)
             commit = build_commit(cfg, tip, files, message)
             run_git(["push", "--quiet", "origin", "%s:refs/heads/%s" % (commit, cfg["branch"])],
@@ -1928,7 +1954,16 @@ def publish(cfg, make_files, message, attempts=5):
             last = e
             if n < attempts:
                 time.sleep(random.uniform(0.2, 1.0) * n)
-    raise Fail("could not push after %d attempts: %s" % (attempts, shown(last)))
+    unknown = ""
+    if files is not None:   # the last push may have gone through with its answer lost
+        try:
+            done = landed(cfg, fetch_tip(cfg, timeout=30), files)
+            if done:
+                return done, attempts
+        except (GitError, Fail):
+            unknown = "; Relevo could not check whether the last attempt went through, so look " \
+                      "at the mailbox before sending again"
+    raise Fail("could not push after %d attempts: %s%s" % (attempts, shown(last), unknown))
 
 
 def sending_format(cfg, tip):
@@ -2048,8 +2083,14 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
         raise Fail("level 'act' does not exist in Relevo; use notify or suggest")
     if level not in LEVELS:
         raise Fail("level must be notify or suggest")
-    if not PRINCIPAL_RE.fullmatch(to or ""):
-        raise Fail("--to must be a principal like alice")
+    recipients = (to or "").split(",")
+    for r in recipients:
+        if not PRINCIPAL_RE.fullmatch(r):
+            raise Fail("--to must be a principal like alice, or several separated by commas (alice,bob)")
+    if len(set(recipients)) != len(recipients):
+        raise Fail("--to lists the same person twice")
+    if len(recipients) > MAX_RECIPIENTS:
+        raise Fail("--to lists %d people; the limit is %d per send" % (len(recipients), MAX_RECIPIENTS))
     secs = parse_ttl(ttl)
     try:
         body = body_bytes.decode("utf-8")
@@ -2066,21 +2107,28 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
                    "the long part somewhere you both can read (a branch, a document) and send where it is."
                    % (len(body.strip("\n")), BODY_CAP))
     created = int(now_ts())
-    mid = "%s-%s" % (dt.datetime.fromtimestamp(created, dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
-                     secrets.token_hex(8))
-    message_file(1, cfg, to, mid, created, created + secs, level, body)   # the size check, before any fetch
+    stamp_ = dt.datetime.fromtimestamp(created, dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    # One message per recipient, each with its own id and its own signature: 1:n is n
+    # messages 1:1, so every copy is bound to one reader and verified as usual.
+    ids = dict((r, "%s-%s" % (stamp_, secrets.token_hex(8))) for r in recipients)
+    for r in recipients:   # the size check, before any fetch
+        message_file(1, cfg, r, ids[r], created, created + secs, level, body)
     if dry_run:
         # No fetch and nothing recorded: the format is the one the last fetched tip asks for.
         try:
             fmt, _ = sending_format(cfg, local_tip(cfg))
         except Fail as e:
             raise Fail("%s (dry run, against the last fetched mailbox)" % shown(e))
-        _, text, _ = message_file(fmt, cfg, to, mid, created, created + secs, level, body, cfg.mailbox_pin)
-        print("Would send to %s (level %s, format %d), id %s:\n%s" % (to, level, fmt, mid, text))
+        if fmt == 1 and len(recipients) > 1:
+            raise Fail("sending to several people at once needs format 2 (dry run)")
+        for r in recipients:
+            _, text, _ = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, cfg.mailbox_pin)
+            print("Would send to %s (level %s, format %d), id %s:\n%s" % (r, level, fmt, ids[r], text))
         return 0
-    pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
-    if to not in set(p for p, _, _ in pinned):
-        eprint("warning: %s is not in your pinned signers; they may not be able to answer or be on the team" % to)
+    pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
+    for r in recipients:
+        if r not in set(p for p, _, _ in pinned):
+            eprint("warning: %s is not in your pinned signers; they may not be able to answer or be on the team" % r)
     built = {}
 
     def make_files(tip):
@@ -2088,23 +2136,33 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False):
         if said is not None and said < fmt:
             eprint("warning: the mailbox says format %d, but you already sent format %d; it never goes back"
                    % (said, fmt))
+        if fmt == 1 and len(recipients) > 1:
+            # A format 1 receiver accepts only a commit that adds exactly one file.
+            raise Fail("sending to several people at once needs format 2; send to each one separately")
         key = (fmt, pin if fmt == 2 else None)   # a retry after a new pin builds and signs again
         if key not in built:
-            path, _, data = message_file(fmt, cfg, to, mid, created, created + secs, level, body, pin)
-            files = {path: data}
-            if fmt == 2:
-                files[path[:-3] + ".sig"] = sign_v2(cfg, data)
+            files = {}
+            for r in recipients:
+                path, _, data = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, pin)
+                files[path] = data
+                if fmt == 2:
+                    files[path[:-3] + ".sig"] = sign_v2(cfg, data)
             built[key] = files
         built["last"] = fmt
         return built[key]
 
-    commit, tries = publish(cfg, make_files, "relevo: message %s to %s" % (mid, to))
+    if len(recipients) == 1:
+        what = "relevo: message %s to %s" % (ids[recipients[0]], recipients[0])
+    else:
+        what = "relevo: %d messages to %s" % (len(recipients), ", ".join(recipients))
+    commit, tries = publish(cfg, make_files, what)
     if tries > 1:
         eprint("note: the first push raced with another one; sent on attempt %d" % tries)
-    if built["last"] == 2:
-        print("sent %s to %s (level %s, format 2), commit %s" % (mid, to, level, commit))
-    else:
-        print("sent %s to %s (level %s), commit %s" % (mid, to, level, commit))
+    for r in recipients:
+        if built["last"] == 2:
+            print("sent %s to %s (level %s, format 2), commit %s" % (ids[r], r, level, commit))
+        else:
+            print("sent %s to %s (level %s), commit %s" % (ids[r], r, level, commit))
     return 0
 
 
@@ -2223,7 +2281,7 @@ def cmd_init(args):
 
 
 def mailbox_state(cfg, tip):
-    pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
+    pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
     current, conflicts, invalid = parse_signers(read_blob(cfg.mailbox, tip, ALLOWED_PATH) or "")
     return pinned, current, conflicts, invalid
 
@@ -2306,7 +2364,7 @@ def cmd_revoke(args):
         keys = [public_key_of(args.key)]
         label = "key from %s" % args.key
     else:
-        pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
+        pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
         keys = [(t, b) for p, t, b in pinned if p == args.principal]
         label = args.principal
         if not keys:
@@ -2314,7 +2372,10 @@ def cmd_revoke(args):
     for t, b in keys:
         print("  revoke %s (%s)" % (fingerprint(b), t))
     confirm("revoke", "Revoke %s for everyone on this mailbox?" % label)
-    local, _ = parse_revoked(cfg.revoked.read_text() if cfg.revoked.is_file() else "")
+    local, bad = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace") if cfg.revoked.is_file() else "")
+    if bad:
+        # Rewriting the list would drop the line, and with it a revocation.
+        raise Fail("your local revoked_keys (%s) has an invalid line; fix it by hand first" % cfg.revoked)
     merged = local + [k for k in keys if k not in local]
     atomic_write(cfg.revoked, "".join("%s %s\n" % k for k in merged))
     print("Revoked locally.")
@@ -2388,6 +2449,10 @@ def cmd_show(args):
                 print("Relevo could not check the mailbox (%s). Nothing shown." % e)
                 return 0
             res = check_mailbox(cfg, state, tip, now_ts(), only=key)
+            # Showing again never changes what was decided: a re-check that fails now (a
+            # signer list edited for a while) must not clear the read mark, or the message
+            # would be delivered again once it verifies.
+            state["seen"][key] = rec
             save_state(cfg, state)
             if res.blocked:
                 print("Relevo: %s" % res.blocked)
@@ -2435,7 +2500,7 @@ def cmd_status(args):
     pin = cfg.mailbox_pin
     print("mailbox id: %s" % (pin or ("MALFORMED PIN: no format 2 message is delivered" if cfg.get("mailbox_id")
                                      else "not pinned (format 2 messages are not checked)")))
-    pinned, _, _ = parse_signers(cfg.pinned.read_text() if cfg.pinned.is_file() else "")
+    pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
     print("pinned signers (%d):" % len(pinned))
     for e in pinned:
         print("  " + describe(e))
@@ -2473,7 +2538,7 @@ def cmd_status(args):
             print("pending trust changes: none")
     except Fail as e:
         print("pending trust changes: unknown (%s)" % e)
-    rev, _ = parse_revoked(cfg.revoked.read_text()) if cfg.revoked.is_file() else ([], [])
+    rev, _ = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace")) if cfg.revoked.is_file() else ([], [])
     print("revoked keys: %d%s" % (len(rev), "" if cfg.revoked.is_file() else " (FILE MISSING: nothing is delivered)"))
     print("last fetch: %s" % (iso(st["last_fetch"]) if st.get("last_fetch") else "never"))
     if st.get("failures"):
@@ -2575,7 +2640,7 @@ def build_parser():
     s = sub.add_parser("trust", help="review and pin changes to allowed_signers (human, TTY)")
     s.set_defaults(func=cmd_trust)
     s = sub.add_parser("send", help="send a message (body on stdin)")
-    s.add_argument("--to", required=True)
+    s.add_argument("--to", required=True, help="recipient, or several separated by commas (format 2)")
     s.add_argument("--level", required=True)
     s.add_argument("--ttl", default="7d")
     s.add_argument("--dry-run", action="store_true")

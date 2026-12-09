@@ -8,6 +8,8 @@ The user wants to send a message through Relevo. Their arguments: `$ARGUMENTS`
 
 1. Work out the recipient, the level and the text.
    - The recipient is the first word. The level is `notify` (default) or `suggest`. Never use any other level.
+   - Several recipients go comma-separated, with no spaces (`bob,carol`), at most 20. Each one gets
+     their own signed copy; it needs a mailbox in format 2.
    - If the user asked you to write the message, draft it. Keep it short and plain.
    - The text can be at most 7,000 characters. If it is longer, ask the user whether to shorten it,
      split it into several messages, or put the long part somewhere they both can read (a branch,
