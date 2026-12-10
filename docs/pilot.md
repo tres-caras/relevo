@@ -1,7 +1,7 @@
 # A two-week pilot
 
 This is the plan for the first use of Relevo between real people: two or three colleagues,
-each on their own computer and account, for two weeks of ordinary work. Until now every run
+each on their own computer and account, for two weeks of real tasks. Until now every run
 was one person playing both sides ([for-agent-vendors.md](for-agent-vendors.md), "What has
 not been shown"). The pilot answers one question: **does Relevo hold up when the other side
 is a real person, with real messages?** "Hold up" means four things:
@@ -16,7 +16,16 @@ The others **take part**. The organizer takes part too.
 
 ## Before you agree to take part
 
-- **What you send.** Real work, but nothing secret: no passwords, tokens, customer data or
+- **Which accounts, and for what.** Until Relevo is more stable, we suggest trying it with
+  something personal:
+  - a personal account with your agent;
+  - your own machine;
+  - a private repository on your personal git host;
+  - a side project, not your employer's code or data.
+
+  It's your call. If you use it for work, your employer's rules on AI tools and on where
+  code may live apply.
+- **What you send.** Real tasks, but nothing secret: no passwords, tokens, customer data or
   anything you wouldn't commit to a shared repository. Messages are not encrypted.
   Everyone with access to the mailbox reads them, and they stay in its git history
   ([try-it-with-a-colleague.md](try-it-with-a-colleague.md), step 8).
@@ -68,7 +77,7 @@ The others **take part**. The organizer takes part too.
 6. **Note** the setup in the log: one row with `direction` set to `setup`, the minutes it
    took, and every place you got stuck.
 
-## Days 1 to 14: use it for real work
+## Days 1 to 14: use it for real tasks
 
 - **At least three exchanges a week each.** An exchange is a message and, when it asks
   something, its answer. [use-cases.md](use-cases.md) has the cases that fit:
