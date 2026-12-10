@@ -12,8 +12,8 @@ checks run on the receiving side.
 
 https://github.com/user-attachments/assets/04ab4204-9e77-4229-b8c4-9bca11ea610d
 
-How it works and where it's going: the mailbox, sending, the checks on the receiving side,
-how a message reaches the model, and what comes next.
+A walkthrough of the git mailbox: how a message is sent, how the receiver verifies it and
+shows it to the model, and the roadmap.
 
 ## Why
 
