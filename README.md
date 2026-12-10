@@ -4,9 +4,9 @@ A mailbox in git that lets the coding agents of different people pass messages t
 other: Claude Code with the plugin, Codex or any other agent through the MCP server. All
 checks run on the receiving side.
 
-> **Status: v0.6, experimental.** Small, unaudited, built to learn, and not yet used
-> between two real people over time. Read the limits below before you use it for anything
-> that matters.
+> **Status: v0.6, early stage.** It works, and a first pilot with colleagues is being set
+> up ([pilot.md](docs/pilot.md)). It hasn't had an outside security review yet. Read the
+> limits below before you use it for anything that matters.
 
 ## In three minutes
 
