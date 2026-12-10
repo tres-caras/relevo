@@ -2179,10 +2179,53 @@ def build_commit(cfg, tip, files, message):
                     git_dir=mb, env_extra=env)
         tree = run_git(["write-tree"], git_dir=mb, env_extra=env).strip()
         try:
-            return run_git(["commit-tree", "-S", "-p", tip, "-m", message, tree], git_dir=mb,
-                           cfg=["user.signingkey=%s" % key], env_extra=env, user_config=True).strip()
+            commit = run_git(["commit-tree", "-S", "-p", tip, "-m", message, tree], git_dir=mb,
+                             cfg=["user.signingkey=%s" % key], env_extra=env, user_config=True).strip()
         except GitError as e:
             raise Fail("could not sign the commit with %s (%s)" % (key, shown(e)))
+    check_own_signature(cfg, commit)
+    return commit
+
+
+def check_own_signature(cfg, commit):
+    """The commit we just signed must carry our own key, the one our line in allowed_signers
+    names. Signing goes through the user's git config, and a signing program set there
+    (gpg.ssh.program) may sign with a key of its own and ignore user.signingkey. Receivers
+    would then hold or reject every message, or the sender would be tied to a key that is not
+    only for Relevo. Checked before anything is pushed, the way a receiver checks it: with the
+    ssh-keygen from PATH and an allowed signers file that holds only our key."""
+    key = cfg["signing_key"]
+    if key.startswith("key::"):
+        toks = split_ws(key[5:])
+        if len(toks) < 2 or toks[0] not in KEY_TYPES or not key_blob_ok(toks[0], toks[1]):
+            raise Fail("cannot read the public key in the signing_key setting")
+        kt, kb = toks[0], toks[1]
+    else:
+        kt, kb = public_key_of(key)
+    want = fingerprint(kb)
+    raw = run_git(["cat-file", "commit", commit], git_dir=cfg.mailbox, binary=True) or b""
+    for line in raw.split(b"\n\n", 1)[0].split(b"\n"):
+        if line.startswith((b"gpgsig ", b"gpgsig-sha256 ")) and line.split(b" ", 1)[1].strip() != SSH_ARMOR:
+            raise Fail("the commit was not signed with an SSH key; nothing was sent")
+    with tempfile.TemporaryDirectory() as td:
+        signers = os.path.join(td, "allowed_signers")
+        with open(signers, "w") as f:
+            f.write(signer_line(cfg["me"], kt, kb) + "\n")
+        out = run_git(["log", "-1", "--format=%G?%x00%GF", commit], git_dir=cfg.mailbox,
+                      cfg=["gpg.ssh.allowedSignersFile=%s" % signers]).rstrip("\n").split("\0")
+    status, got = (out + ["", ""])[:2]
+    if status == "G" and got == want:
+        return
+    if status == "N":
+        what = "not at all"
+    elif got and got != want:
+        what = "with another key (%s)" % got
+    else:
+        what = "in a way that could not be checked"
+    raise Fail("the commit was signed %s, not with your Relevo key %s (%s). A signing program in "
+               "your git config (gpg.ssh.program) may use a key of its own. Nothing was sent. To "
+               "have Relevo sign with ssh-keygen in this mailbox only, run: "
+               "git -C %s config gpg.ssh.program ssh-keygen" % (what, want, key, cfg.mailbox))
 
 
 def landed(cfg, tip, files):

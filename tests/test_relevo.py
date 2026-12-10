@@ -618,6 +618,28 @@ class TestShowAndSet(World):
 
 
 class TestGuardAndSending(World):
+    def test_41_send_refuses_a_commit_signed_with_another_key(self):
+        # A signing program in the git config can sign with a key of its own and ignore
+        # user.signingkey (a hosted environment that signs every commit, a wrapper). Relevo
+        # must notice before it pushes, not leave the receivers holding unknown signatures.
+        prog = self.tmp / "other-signer"
+        prog.write_text('#!/bin/bash\na=("$@")\nfor i in "${!a[@]}"; do\n'
+                        '  [ "${a[$i]}" = "-f" ] && a[$((i+1))]="%s"\ndone\n'
+                        'exec ssh-keygen "${a[@]}"\n' % self.keys["mallory"])
+        prog.chmod(0o755)
+        mailbox = self.tmp / "alice" / "mailbox.git"
+        self.git(mailbox, "config", "gpg.ssh.program", str(prog))
+        before = self.remote_tip()
+        p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"hi\n")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not with your Relevo key", p.stderr)
+        self.assertIn("Nothing was sent", p.stderr)
+        self.assertEqual(self.remote_tip(), before)
+        # The way out the error names: ssh-keygen for this mailbox only. Then it goes through.
+        self.git(mailbox, "config", "gpg.ssh.program", "ssh-keygen")
+        self.send("alice", "bob", "hi again\n")
+        self.assertIn("hi again", self.context(self.hook("bob")))
+
     def guard(self, command):
         data = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
         p = self.cli("bob", "guard", input=json.dumps(data).encode())
