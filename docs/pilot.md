@@ -20,7 +20,8 @@ The others **take part**. The organizer takes part too.
   something personal:
   - a personal account with your agent;
   - your own machine;
-  - a private repository on your personal git host;
+  - for the mailbox, one private repository that the organizer creates on their personal
+    account (GitHub, GitLab, …), shared only with the participants;
   - a side project, not your employer's code or data.
 
   It's your call. If you use it for work, your employer's rules on AI tools and on where
