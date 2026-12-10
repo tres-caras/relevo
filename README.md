@@ -8,6 +8,13 @@ checks run on the receiving side.
 > between two real people over time. Read the limits below before you use it for anything
 > that matters.
 
+## In three minutes
+
+https://github.com/user-attachments/assets/04ab4204-9e77-4229-b8c4-9bca11ea610d
+
+How it works and where it's going: the mailbox, sending, the checks on the receiving side,
+how a message reaches the model, and what comes next.
+
 ## Why
 
 Claude Code can pass messages between sessions of one account, but not between people.
