@@ -48,8 +48,9 @@ Send it to whoever creates the mailbox.
 The mailbox is its own repository, shared by the two of you:
 
 - **new, empty and private**, only for Relevo: not a code repository, and not Relevo's own;
-- **on the git host your team already uses** (GitHub, GitLab, an internal server), in an
-  organization account your team controls if the messages are about work;
+- **if the messages are about work, on the git host your team already uses** (GitHub,
+  GitLab, an internal server), in an organization account your team controls. For a
+  personal side project, a private repository on one person's own account is fine;
 - **only the two of you have access**, read and write. Everyone who can read it can read
   every message: they are not encrypted (step 8).
 

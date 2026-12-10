@@ -208,7 +208,7 @@ Or inside Claude Code: `/plugin marketplace add tres-caras/relevo`, then
 
 The plugin does nothing until you set up a mailbox with `relevo init`. To try it with a
 colleague, follow [docs/try-it-with-a-colleague.md](docs/try-it-with-a-colleague.md). For a
-two-week pilot with real work, what to note and when to stop: [docs/pilot.md](docs/pilot.md).
+two-week pilot with real tasks, what to note and when to stop: [docs/pilot.md](docs/pilot.md).
 For five ways two people use it (handoff, review request, a question, research context,
 on-call), and a recipe to try each one on a single machine, see
 [docs/use-cases.md](docs/use-cases.md).
