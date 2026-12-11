@@ -2784,6 +2784,7 @@ def cmd_line(args):
 def cmd_status(args):
     cfg = Cfg().load()
     st = load_state(cfg)
+    print("version:    %s" % RELEVO_VERSION)
     print("home:       %s" % cfg.home)
     print("me:         %s" % cfg["me"])
     print("remote:     %s (branch %s)" % (cfg["remote"], cfg["branch"]))
@@ -2849,6 +2850,8 @@ def cmd_status(args):
 
 def cmd_log(args):
     cfg = Cfg().load()
+    if getattr(args, "sent", False):
+        return log_sent(cfg)
     st = load_state(cfg)
     for key, rec in sorted(st["seen"].items(), key=lambda kv: kv[1].get("at", "")):
         print("%s  %-8s %s  from %s%s" % (rec.get("at", "?"), rec["status"], show_key(key), rec.get("sender", "?"),
@@ -2857,6 +2860,23 @@ def cmd_log(args):
         print("nothing recorded yet")
     else:
         print("Use `relevo show <id>` to read an accepted message again.")
+    return 0
+
+
+def log_sent(cfg):
+    """What this computer sent, from sent.json: when, the id, to whom, and what it answers.
+    Never the text. A send that surely failed is not there; one whose outcome Relevo could
+    not tell stays, so check the mailbox for those."""
+    now = now_ts()
+    # The same window and checks as the records themselves: older ones are pruned only at the
+    # next send, and a damaged file must not put arbitrary text in front of the model.
+    sent = dict((k, v) for k, v in load_sent(cfg).items()
+                if now - v["at"] < SENT_KEEP and PRINCIPAL_RE.fullmatch(v["to"]))
+    for k, v in sorted(sent.items(), key=lambda kv: (kv[1]["at"], kv[0])):
+        re_id = v.get("re") if isinstance(v.get("re"), str) and ID_RE.fullmatch(v["re"]) else None
+        print("%s  sent     %s  to %s%s" % (iso(v["at"]), k, v["to"], "  (answers %s)" % re_id if re_id else ""))
+    if not sent:
+        print("nothing sent from this computer in the last %d days" % (SENT_KEEP // 86400))
     return 0
 
 
@@ -2920,6 +2940,7 @@ def cmd_guard(args):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="relevo", description="A git mailbox for Claude Code sessions.")
+    p.add_argument("--version", action="version", version="relevo %s" % RELEVO_VERSION)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("init", help="set up and pin the trust root (human, TTY)")
     s.add_argument("--remote", required=True)
@@ -2957,7 +2978,9 @@ def build_parser():
     s.add_argument("value")
     s.set_defaults(func=cmd_set)
     sub.add_parser("status").set_defaults(func=cmd_status)
-    sub.add_parser("log").set_defaults(func=cmd_log)
+    s = sub.add_parser("log", help="what was received; with --sent, what this computer sent")
+    s.add_argument("--sent", action="store_true", help="the messages sent from this computer (ids, never the text)")
+    s.set_defaults(func=cmd_log)
     s = sub.add_parser("line", help="print your allowed_signers line")
     s.add_argument("--me", required=True)
     s.add_argument("--signing-key", required=True)
