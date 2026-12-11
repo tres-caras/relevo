@@ -243,7 +243,7 @@ In your terminal (`plugins/relevo/bin/relevo`):
 | `relevo init --remote <url> --me <name> --signing-key <key.pub> [--mailbox-id <id>]` | Clones the mailbox and pins its key list after you review it, and its mailbox id, compared with the one your team gave you. |
 | `relevo trust` | Shows key changes in the mailbox and lets you accept them. |
 | `relevo revoke <name>` | Revokes a person's keys for everyone, with a signed commit. |
-| `relevo status` / `relevo log` | Setup and the history of accepted, held, rejected and expired messages. |
+| `relevo status` / `relevo log` | Setup (with the version) and the history of accepted, held, rejected and expired messages. `relevo log --sent` lists what this computer sent: ids, recipients and times, never the text. |
 | `relevo show <id>` | Verifies and prints an already delivered message again. |
 | `relevo set delivery notice\|full` | `notice`: the hook only says who wrote; read the text with `/relevo:inbox`. |
 | `relevo set trigger prompt\|doorbell` | `doorbell`: open sessions watch `RELEVO_HOME/ring` and fetch when it changes. |
