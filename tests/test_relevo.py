@@ -663,7 +663,12 @@ class TestGuardAndSending(World):
         self.assertIn("warning", out)
         self.assertIn("pushing anyway", out)
         self.assertNotEqual(self.remote_tip(), before)
-        self.send("carol", "bob", "after revocation\n")
+        # The revocation took effect: carol's own client now refuses to sign with that key
+        # (test_v2_81), and a message signed with it anyway is not shown.
+        p = self.cli("carol", "send", "--to", "bob", "--level", "notify", input=b"after revocation\n")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("is revoked", p.stderr)
+        self.put("carol", "bob", "carol", body="after revocation\n")
         self.assertNotIn("after revocation", self.context(self.hook("bob")))
 
     def guard(self, command):
