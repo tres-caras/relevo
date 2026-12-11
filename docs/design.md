@@ -311,6 +311,16 @@ prompt. It runs `relevo send --to <p> --level <l>` with the body on stdin. `rele
    takes seconds, so writers that retry in step keep colliding: with 3 attempts and a
    fixed short wait, one of three sends started in the same second failed. With the
    growing wait, four at once all went through (the last on its 4th attempt).
+   Before it builds, on every attempt, it checks its own key against the fetched mailbox.
+   A key revoked there or in the local list stops the send: receivers that have seen the
+   revocation reject what it signs, for good. A key that isn't listed under its own name in
+   `.relevo/allowed_signers` (not listed yet, another key listed for the name, or the key
+   listed under two names) gets a warning and is sent: receivers hold the message unseen,
+   and it shows once the list is fixed. Whether each receiver has accepted the key is theirs
+   to know, so a sender can't check that. `--dry-run` runs the same check against the last
+   fetched mailbox. The key is read from git's `key::` literal or the `.pub` next to it,
+   never with `ssh-keygen -y`, which may ask for a passphrase; without either, the check is
+   skipped with a note.
 3. Commits use the name `relevo-<me>` and the email `<me>@relevo.invalid`: attribution comes
    from the signature, and no personal email lands in the mailbox history.
 

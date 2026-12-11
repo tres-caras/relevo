@@ -142,6 +142,18 @@ class McpServerTest(World2):
         out, _ = b.tool("relevo_inbox")
         self.assertIn("no new messages", out)
 
+    def test_mcp_02b_a_send_receivers_will_hold_carries_its_warning(self):
+        # The CLI sends and warns on stderr with exit 0 (test_v2_79); the agent must see it too,
+        # or a person sending through MCP gets the silent "sent" this warning exists to end.
+        cur = self.git(self.remote, "show", "main:.relevo/allowed_signers") + "\n"
+        keep = "".join(l + "\n" for l in cur.split("\n") if l and not l.startswith("alice "))
+        self.forge({".relevo/allowed_signers": ("100644", keep.encode())}, msg="drop alice")
+        c = self.client("alice", answer={"action": "accept", "content": {"send": True}})
+        out, err = c.tool("relevo_send", to="bob", level="notify", body="held for now\n")
+        self.assertFalse(err, out)
+        self.assertIn("sent ", out)
+        self.assertIn("warning: alice is not in the mailbox's .relevo/allowed_signers yet", out)
+
     def test_mcp_03_declined_or_cancelled_is_not_sent(self):
         for answer in ({"action": "decline"}, {"action": "cancel"},
                        {"action": "accept", "content": {"send": False}},

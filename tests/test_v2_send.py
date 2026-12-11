@@ -267,6 +267,79 @@ class TestSendV2(SendWorld):
         finally:
             subprocess.run(["kill", env.get("SSH_AGENT_PID", "0")], stderr=subprocess.PIPE)
 
+    # ---- the sender's own key, as the mailbox sees it -------------------------------
+    def drop_line(self, person):
+        cur = self.show(".relevo/allowed_signers").decode()
+        keep = "".join(l + "\n" for l in cur.split("\n") if l and not l.startswith(person + " "))
+        self.forge({".relevo/allowed_signers": ("100644", keep.encode())}, msg="drop %s" % person)
+
+    def pub(self, person):
+        return tuple(open(self.keys[person] + ".pub").read().split()[:2])
+
+    def test_v2_79_a_sender_not_in_the_list_is_warned_and_the_message_shows_once_it_is_back(self):
+        cur = self.show(".relevo/allowed_signers").decode()
+        self.drop_line("alice")
+        p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"esperando la linea\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("warning: alice is not in the mailbox's .relevo/allowed_signers yet", p.stderr)
+        self.assertIn("hold this message unseen", p.stderr)
+        self.assertEqual(p.stderr.count("warning: alice is not"), 1)
+        self.assertNotIn("esperando la linea", self.context(self.hook("bob")))       # held, as the warning says
+        p = self.cli("alice", "send", "--to", "bob", "--level", "notify", "--dry-run", input=b"x\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("not in the mailbox's .relevo/allowed_signers yet", p.stderr)
+        self.assertIn("dry run", p.stderr)
+        self.forge({".relevo/allowed_signers": ("100644", cur.encode())}, msg="line back")
+        self.assertIn("esperando la linea", self.context(self.hook("bob")))          # not lost
+        p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"ya esta\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("warning", p.stderr)
+
+    def test_v2_80_a_key_other_than_the_listed_one_is_warned(self):
+        self.write_cfg("alice", signing_key=self.keys["mallory"])
+        self.set_format(2)
+        p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"con otra clave\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("the mailbox lists another key for alice (%s)" % self.fingerprint("alice"), p.stderr)
+        self.assertIn("signed with %s" % self.fingerprint("mallory"), p.stderr)
+        self.assertIn(str(self.tmp / "alice" / "config.json"), p.stderr)
+
+    def test_v2_81_a_revoked_key_sends_nothing_from_the_mailbox_or_the_local_list(self):
+        self.set_format(2)
+        self.forge({".relevo/revoked_keys": ("100644", ("%s %s\n" % self.pub("alice")).encode())}, msg="revoke")
+        self.send_fails("alice", "is revoked", self.fingerprint("alice"), "Nothing was sent",
+                        str(self.tmp / "alice" / "config.json"))
+        sent = self.tmp / "alice" / "sent.json"
+        self.assertEqual(json.loads(sent.read_text()) if sent.exists() else {}, {})   # the note is taken back
+        self.assertEqual(self.cfg("alice").get("sender_format", 1), 1)                # the floor did not move
+        p = self.cli("alice", "send", "--to", "bob", "--level", "notify", "--dry-run", input=b"x\n")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("is revoked", p.stderr)
+        # Only on this machine: alice's client saw the revocation once (her hook merges it into her
+        # local list), then someone deleted the line from the mailbox. The local list keeps it.
+        self.hook("alice")
+        self.forge({".relevo/revoked_keys": ("100644", b"")}, msg="unrevoke")
+        self.assertIn("%s %s" % self.pub("alice"), (self.tmp / "alice" / "revoked_keys").read_text())
+        self.send_fails("alice", "is revoked")
+
+    def test_v2_82_a_key_listed_under_two_names_is_warned(self):
+        cur = self.show(".relevo/allowed_signers").decode()
+        line = 'alicia namespaces="git" %s %s\n' % self.pub("alice")
+        self.forge({".relevo/allowed_signers": ("100644", (cur + line).encode())}, msg="two names")
+        p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"dos nombres\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("listed under two names", p.stderr)
+
+    def test_v2_83_a_key_without_a_pub_file_is_not_checked_and_still_sends(self):
+        # Reading the public half of a private key alone takes ssh-keygen, which may ask for a
+        # passphrase: the check is skipped with a note, and the send goes on as before.
+        os.rename(self.keys["alice"] + ".pub", self.keys["alice"] + ".pub.away")
+        self.drop_line("alice")
+        p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"sin pub\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("could not read the public half of your signing key", p.stderr)
+        self.assertNotIn("warning", p.stderr)
+
     def test_v2_72_a_failed_signature_sends_nothing(self):
         self.set_format(2)
         self.write_cfg("alice", signing_key=str(self.tmp / "no-such-key"))

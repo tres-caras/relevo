@@ -2244,6 +2244,60 @@ def publish(cfg, make_files, message, attempts=5):
     raise err
 
 
+def own_key(cfg):
+    """(keytype, b64) of the configured signing key, read without asking for anything: git's
+    literal `key::`, or the .pub file next to the key. None if neither gives one (a private
+    key alone would need ssh-keygen, which may ask for its passphrase)."""
+    key = cfg["signing_key"]
+    if key.startswith("key::"):
+        toks = split_ws(key[5:])
+    else:
+        try:
+            toks = split_ws(Path(key if key.endswith(".pub") else key + ".pub").read_text().split("\n")[0])
+        except (OSError, UnicodeDecodeError):
+            return None
+    if len(toks) >= 2 and toks[0] in KEY_TYPES and key_blob_ok(toks[0], toks[1]):
+        return toks[0], toks[1]
+    return None
+
+
+def own_key_problem(cfg, tip, mine):
+    """What stands between a message signed with `mine` and its receivers, as far as the
+    mailbox at `tip` and the local revocation list tell: (fatal, text), or None. A revoked
+    key is fatal: what it signs is rejected for good. The rest is a warning: the message is
+    held unseen, not lost, and shows once the list is fixed. What each receiver has pinned
+    only it knows, so that is not checked here."""
+    me = cfg["me"]
+    t, b = mine
+    fp = fingerprint(b)
+    revoked = set()
+    if cfg.revoked.is_file():
+        revoked.update(parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace"))[0])
+    text = read_blob(cfg.mailbox, tip, REVOKED_PATH)
+    if text is not None:
+        revoked.update(parse_revoked(text)[0])
+    if (t, b) in revoked:
+        return True, ("your signing key %s is revoked, and receivers that have seen the revocation reject "
+                      "what it signs, for good. To send again, make a new key, have its line (`relevo line`) "
+                      "added to the mailbox, and point `signing_key` in %s at it" % (fp, cfg.path))
+    entries, conflicts, _ = parse_signers(read_blob(cfg.mailbox, tip, ALLOWED_PATH) or "")
+    if (me, t, b) in entries:
+        return None
+    if any(c.startswith(fp + " ") for c in conflicts):
+        return False, ("your signing key %s is listed under two names in the mailbox's .relevo/allowed_signers, "
+                       "so receivers trust it for neither: they will hold this message unseen until the extra "
+                       "line is removed" % fp)
+    others = [fingerprint(e[2]) for e in entries if e[0] == me]
+    if others:
+        return False, ("the mailbox lists another key for %s (%s), and this message is signed with %s: "
+                       "receivers will hold it unseen until this key's line (`relevo line`) is added, or "
+                       "send again with `signing_key` in %s pointing at the listed key"
+                       % (me, ", ".join(others), fp, cfg.path))
+    return False, ("%s is not in the mailbox's .relevo/allowed_signers yet: receivers will hold this message "
+                   "unseen until your line (`relevo line`) is added there and, if they don't have it yet, "
+                   "they accept it with `relevo trust`" % me)
+
+
 def sending_format(cfg, tip):
     """The format to send in at `tip` (format-v2.md, section 5), as (format, what the mailbox
     says or None). The mailbox's `format` and this client's floor decide; the higher wins.
@@ -2401,6 +2455,10 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
     ids = dict((r, "%s-%s" % (stamp_, secrets.token_hex(8))) for r in recipients)
     for r in recipients:   # the size check, before any fetch
         message_file(1, cfg, r, ids[r], created, created + secs, level, body)
+    mine = own_key(cfg)   # read once, before anything is built: checked against each fetched tip
+    if mine is None:
+        eprint("note: Relevo could not read the public half of your signing key (no .pub next to it, or a "
+               "malformed key::), so it was not checked against the mailbox's list")
     if dry_run:
         # No fetch and nothing recorded: the format is the one the last fetched tip asks for.
         try:
@@ -2409,6 +2467,11 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
             raise Fail("%s (dry run, against the last fetched mailbox)" % shown(e))
         if fmt == 1 and len(recipients) > 1:
             raise Fail("sending to several people at once needs format 2 (dry run)")
+        problem = own_key_problem(cfg, local_tip(cfg), mine) if mine else None
+        if problem and problem[0]:
+            raise Fail("%s (dry run, against the last fetched mailbox)" % problem[1])
+        if problem:
+            eprint("warning: %s (dry run, against the last fetched mailbox)." % problem[1])
         for r in recipients:
             _, text, _ = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, cfg.mailbox_pin,
                                       re_id if fmt == 2 else None)
@@ -2421,6 +2484,18 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
     built = {}
 
     def make_files(tip):
+        # Before the format, so a refused send doesn't raise the floor.
+        problem = own_key_problem(cfg, tip, mine) if mine else None
+        if problem and problem[0]:
+            if "last" in built:   # an earlier attempt pushed; landed() found nothing, but say so
+                err = Fail("%s. This attempt sent nothing; an earlier one may have gone through, so look at "
+                           "the mailbox before sending again." % problem[1])
+                err.outcome_unknown = True
+                raise err
+            raise Fail("%s. Nothing was sent." % problem[1])
+        if problem and "warned_key" not in built:   # once per send, even if a retry sees another list
+            eprint("warning: %s." % problem[1])
+            built["warned_key"] = True
         fmt, said, pin = decide_format(cfg, tip)
         if said is not None and said < fmt:
             eprint("warning: the mailbox says format %d, but you already sent format %d; it never goes back"

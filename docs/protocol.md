@@ -349,6 +349,11 @@ An agent host (the program around the model) that integrates Relevo:
 - A body with a character that a receiver removes (section 6, step 4) is refused too: what
   the person confirmed is what the receiver shows. The client says which character and
   where, and does not remove it on its own. Newlines and tabs pass.
+- Before signing, the client SHOULD check its own key against the mailbox it just fetched.
+  If the key is revoked there or in its local list, it SHOULD send nothing. If the key isn't
+  listed under its principal in `.relevo/allowed_signers`, it SHOULD tell the person that
+  receivers will hold the message unseen until the list is fixed. It can't check what each
+  receiver has pinned.
 - **One to many.** There is no broadcast message. To send the same text to several people,
   the client writes one message per recipient, each with its own id, its own `to` and its
   own signature, and SHOULD put them in one change (one commit). Each copy is bound to one
