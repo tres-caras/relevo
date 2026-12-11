@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 PRINCIPAL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -528,6 +529,13 @@ def clean(text):
 _STRIP = re.compile(
     "[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e"
     "\u2060\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+_CONTROL_NAMES = {"\0": "NUL", "\b": "backspace", "\x0b": "vertical tab", "\f": "form feed",
+                  "\r": "carriage return", "\x1b": "escape", "\x7f": "delete", "\x85": "next line"}   # unnamed in unicodedata
+_HIDDEN_HINTS = {   # where a sender most likely got one without meaning to
+    "\r": "; Windows line endings (CR LF) put one at the end of each line: convert the text to plain newlines",
+    "\u200d": "; some emoji are built with it: write them without it, or in words",
+    "\ufeff": "; some editors put one at the start of a file (a byte order mark): save the text without it",
+}
 
 
 def parse_message(data):
@@ -2290,6 +2298,60 @@ def publish(cfg, make_files, message, attempts=5, own_key="enforce"):
     raise err
 
 
+def own_key(cfg):
+    """(keytype, b64) of the configured signing key, read without asking for anything: git's
+    literal `key::`, or the .pub file next to the key. None if neither gives one (a private
+    key alone would need ssh-keygen, which may ask for its passphrase)."""
+    key = cfg["signing_key"]
+    if key.startswith("key::"):
+        toks = split_ws(key[5:])
+    else:
+        try:
+            toks = split_ws(Path(key if key.endswith(".pub") else key + ".pub").read_text().split("\n")[0])
+        except (OSError, UnicodeDecodeError):
+            return None
+    if len(toks) >= 2 and toks[0] in KEY_TYPES and key_blob_ok(toks[0], toks[1]):
+        return toks[0], toks[1]
+    return None
+
+
+def own_key_problem(cfg, tip, mine):
+    """What stands between a message signed with `mine` and its receivers, as far as the
+    mailbox at `tip` and the local revocation list tell: (fatal, text), or None. A revoked
+    key is fatal: what it signs is rejected for good. The rest is a warning: the message is
+    held unseen, not lost, and shows once the list is fixed. What each receiver has pinned
+    only it knows, so that is not checked here."""
+    me = cfg["me"]
+    t, b = mine
+    fp = fingerprint(b)
+    revoked = set()
+    if cfg.revoked.is_file():
+        revoked.update(parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace"))[0])
+    text = read_blob(cfg.mailbox, tip, REVOKED_PATH)
+    if text is not None:
+        revoked.update(parse_revoked(text)[0])
+    if (t, b) in revoked:
+        return True, ("your signing key %s is revoked, and receivers that have seen the revocation reject "
+                      "what it signs, for good. To send again, make a new key, have its line (`relevo line`) "
+                      "added to the mailbox, and point `signing_key` in %s at it" % (fp, cfg.path))
+    entries, conflicts, _ = parse_signers(read_blob(cfg.mailbox, tip, ALLOWED_PATH) or "")
+    if (me, t, b) in entries:
+        return None
+    if any(c.startswith(fp + " ") for c in conflicts):
+        return False, ("your signing key %s is listed under two names in the mailbox's .relevo/allowed_signers, "
+                       "so receivers trust it for neither: they will hold this message unseen until the extra "
+                       "line is removed" % fp)
+    others = [fingerprint(e[2]) for e in entries if e[0] == me]
+    if others:
+        return False, ("the mailbox lists another key for %s (%s), and this message is signed with %s: "
+                       "receivers will hold it unseen until this key's line (`relevo line`) is added, or "
+                       "send again with `signing_key` in %s pointing at the listed key"
+                       % (me, ", ".join(others), fp, cfg.path))
+    return False, ("%s is not in the mailbox's .relevo/allowed_signers yet: receivers will hold this message "
+                   "unseen until your line (`relevo line`) is added there and, if they don't have it yet, "
+                   "they accept it with `relevo trust`" % me)
+
+
 def sending_format(cfg, tip):
     """The format to send in at `tip` (format-v2.md, section 5), as (format, what the mailbox
     says or None). The mailbox's `format` and this client's floor decide; the higher wins.
@@ -2424,8 +2486,16 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
         raise Fail("the message must be UTF-8 text")
     if not body.strip():
         raise Fail("the message is empty")
-    if "\0" in body:
-        raise Fail("the message contains a NUL byte")
+    hidden = _STRIP.search(body)
+    if hidden:
+        # The receiver removes these (clean()), so the text would arrive different from the
+        # one the person confirmed. Refused, never changed quietly: the person fixes it.
+        ch = hidden.group()
+        name = unicodedata.name(ch, "").lower() or _CONTROL_NAMES.get(ch, "a control character")
+        raise Fail("the message has an invisible or control character, U+%04X (%s), on line %d. The "
+                   "receiver would remove it, so they would read a different text from the one you "
+                   "send. Only newlines and tabs are allowed%s."
+                   % (ord(ch), name, body.count("\n", 0, hidden.start()) + 1, _HIDDEN_HINTS.get(ch, "")))
     if not body.endswith("\n"):
         body += "\n"
     if len(body.strip("\n")) > BODY_CAP:
@@ -2439,6 +2509,10 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
     ids = dict((r, "%s-%s" % (stamp_, secrets.token_hex(8))) for r in recipients)
     for r in recipients:   # the size check, before any fetch
         message_file(1, cfg, r, ids[r], created, created + secs, level, body)
+    mine = own_key(cfg)   # read once, before anything is built: checked against each fetched tip
+    if mine is None:
+        eprint("note: Relevo could not read the public half of your signing key (no .pub next to it, or a "
+               "malformed key::), so it was not checked against the mailbox's list")
     if dry_run:
         # No fetch and nothing recorded: the format is the one the last fetched tip asks for.
         try:
@@ -2447,6 +2521,11 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
             raise Fail("%s (dry run, against the last fetched mailbox)" % shown(e))
         if fmt == 1 and len(recipients) > 1:
             raise Fail("sending to several people at once needs format 2 (dry run)")
+        problem = own_key_problem(cfg, local_tip(cfg), mine) if mine else None
+        if problem and problem[0]:
+            raise Fail("%s (dry run, against the last fetched mailbox)" % problem[1])
+        if problem:
+            eprint("warning: %s (dry run, against the last fetched mailbox)." % problem[1])
         for r in recipients:
             _, text, _ = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, cfg.mailbox_pin,
                                       re_id if fmt == 2 else None)
@@ -2459,6 +2538,18 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
     built = {}
 
     def make_files(tip):
+        # Before the format, so a refused send doesn't raise the floor.
+        problem = own_key_problem(cfg, tip, mine) if mine else None
+        if problem and problem[0]:
+            if "last" in built:   # an earlier attempt pushed; landed() found nothing, but say so
+                err = Fail("%s. This attempt sent nothing; an earlier one may have gone through, so look at "
+                           "the mailbox before sending again." % problem[1])
+                err.outcome_unknown = True
+                raise err
+            raise Fail("%s. Nothing was sent." % problem[1])
+        if problem and "warned_key" not in built:   # once per send, even if a retry sees another list
+            eprint("warning: %s." % problem[1])
+            built["warned_key"] = True
         fmt, said, pin = decide_format(cfg, tip)
         if said is not None and said < fmt:
             eprint("warning: the mailbox says format %d, but you already sent format %d; it never goes back"
@@ -2838,6 +2929,7 @@ def cmd_line(args):
 def cmd_status(args):
     cfg = Cfg().load()
     st = load_state(cfg)
+    print("version:    %s" % RELEVO_VERSION)
     print("home:       %s" % cfg.home)
     print("me:         %s" % cfg["me"])
     print("remote:     %s (branch %s)" % (cfg["remote"], cfg["branch"]))
@@ -2903,6 +2995,8 @@ def cmd_status(args):
 
 def cmd_log(args):
     cfg = Cfg().load()
+    if getattr(args, "sent", False):
+        return log_sent(cfg)
     st = load_state(cfg)
     for key, rec in sorted(st["seen"].items(), key=lambda kv: kv[1].get("at", "")):
         print("%s  %-8s %s  from %s%s" % (rec.get("at", "?"), rec["status"], show_key(key), rec.get("sender", "?"),
@@ -2911,6 +3005,23 @@ def cmd_log(args):
         print("nothing recorded yet")
     else:
         print("Use `relevo show <id>` to read an accepted message again.")
+    return 0
+
+
+def log_sent(cfg):
+    """What this computer sent, from sent.json: when, the id, to whom, and what it answers.
+    Never the text. A send that surely failed is not there; one whose outcome Relevo could
+    not tell stays, so check the mailbox for those."""
+    now = now_ts()
+    # The same window and checks as the records themselves: older ones are pruned only at the
+    # next send, and a damaged file must not put arbitrary text in front of the model.
+    sent = dict((k, v) for k, v in load_sent(cfg).items()
+                if now - v["at"] < SENT_KEEP and PRINCIPAL_RE.fullmatch(v["to"]))
+    for k, v in sorted(sent.items(), key=lambda kv: (kv[1]["at"], kv[0])):
+        re_id = v.get("re") if isinstance(v.get("re"), str) and ID_RE.fullmatch(v["re"]) else None
+        print("%s  sent     %s  to %s%s" % (iso(v["at"]), k, v["to"], "  (answers %s)" % re_id if re_id else ""))
+    if not sent:
+        print("nothing sent from this computer in the last %d days" % (SENT_KEEP // 86400))
     return 0
 
 
@@ -2974,6 +3085,7 @@ def cmd_guard(args):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="relevo", description="A git mailbox for Claude Code sessions.")
+    p.add_argument("--version", action="version", version="relevo %s" % RELEVO_VERSION)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("init", help="set up and pin the trust root (human, TTY)")
     s.add_argument("--remote", required=True)
@@ -3011,7 +3123,9 @@ def build_parser():
     s.add_argument("value")
     s.set_defaults(func=cmd_set)
     sub.add_parser("status").set_defaults(func=cmd_status)
-    sub.add_parser("log").set_defaults(func=cmd_log)
+    s = sub.add_parser("log", help="what was received; with --sent, what this computer sent")
+    s.add_argument("--sent", action="store_true", help="the messages sent from this computer (ids, never the text)")
+    s.set_defaults(func=cmd_log)
     s = sub.add_parser("line", help="print your allowed_signers line")
     s.add_argument("--me", required=True)
     s.add_argument("--signing-key", required=True)

@@ -146,12 +146,12 @@ minute per message.
 |---|---|
 | `date` | the day, `2027-01-15` |
 | `person` | your pilot code, `P1` |
-| `relevo` | your Relevo version |
+| `relevo` | your Relevo version (`relevo --version`) |
 | `host` | `claude-code 2.1.x`, `codex 0.175`, … |
 | `model` | the model the session used, if you know it |
 | `direction` | `sent`, `received`, or `setup` |
 | `with` | the other person's code |
-| `msg_id` | the message's id: `relevo send` prints it, and messages are shown with it (`relevo log` lists them). Empty for a send you declined |
+| `msg_id` | the message's id: `relevo send` prints it, and messages are shown with it (`relevo log` lists the ones you received, `relevo log --sent` the ones you sent; a send that was cut off may be listed too, so if in doubt look in the mailbox). Empty for a send you declined |
 | `re` | the id it answers, if it is a reply |
 | `kind` | `handoff`, `review`, `question`, `reply`, `context`, `heads-up`, `test`, `other` |
 | `confirmation` | sent: `accepted`, `declined`, or `not-asked` (not asked is a stop rule) |

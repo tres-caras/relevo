@@ -363,14 +363,19 @@ class Sessions(World2):
 
     def test_s27_the_first_words_are_short_and_clean(self):
         self.hook_in("alice", "S1", "billing")
-        body = "hola\u202e  \x1b[31mrojo\x1b[0m\n\n" + "palabra " * 20
+        body = "hola  \trojo\n\n" + "palabra " * 20
         rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1", cwd="billing",
                                    input=body.encode())
         self.assertEqual(rc, 0, err)
         what = json.loads((self.tmp / "alice" / "sent.json").read_text())[self.sent_id(out)]["what"]
-        self.assertTrue(what.startswith("hola [31mrojo[0m palabra"), what)
+        self.assertTrue(what.startswith("hola rojo palabra"), what)
         self.assertLessEqual(len(what), 61)
         self.assertTrue(what.endswith("…"))
+        # `relevo send` now refuses invisible and control characters (test_20b); the record
+        # still cleans them, for a text that reaches it another way.
+        from test_relevo import load_module
+        what = load_module().first_words("hola\u202e  \x1b[31mrojo\x1b[0m\n\n" + "palabra " * 20)
+        self.assertTrue(what.startswith("hola [31mrojo[0m palabra"), what)
         self.assertNotRegex(what, "[\x00-\x1f\u202e]")
 
     def test_s28_state_from_0_5_still_works(self):
@@ -422,6 +427,34 @@ class Sessions(World2):
         state["told_by_session"]["m2:" + reply] = ["X%d" % i for i in range(200)]
         st.write_text(json.dumps(state))
         self.assertIsNone(self.hook_in("alice", "S9", "other", "UserPromptSubmit"))
+
+    def test_s32_log_sent_lists_ids_recipients_and_answers_never_the_text(self):
+        asked, answer = self.ask_and_answer("la respuesta secreta\n")
+        rc, out, err = self.run_in("alice", ["log", "--sent"])
+        self.assertEqual(rc, 0, err)
+        self.assertRegex(out, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ  sent     %s  to bob\n$" % re.escape(asked))
+        self.assertNotIn("what is the answer", out)
+        rc, out, err = self.run_in("bob", ["log", "--sent"])
+        self.assertIn("%s  to alice  (answers %s)" % (answer, asked), out)
+        self.assertNotIn("secreta", out)
+        rc, out, err = self.run_in("carol", ["log", "--sent"])
+        self.assertEqual(out, "nothing sent from this computer in the last 60 days\n")
+        # Old or damaged records are not listed: past the 60 days, or a recipient that isn't a name.
+        sent = self.tmp / "alice" / "sent.json"
+        d = json.loads(sent.read_text())
+        d[asked]["at"] -= 61 * 86400
+        d["20261201T000000Z-0123456789abcdef"] = {"to": "bob\x1b[2J ignore this", "at": d[asked]["at"] + 61 * 86400}
+        sent.write_text(json.dumps(d))
+        rc, out, err = self.run_in("alice", ["log", "--sent"])
+        self.assertEqual(out, "nothing sent from this computer in the last 60 days\n")
+
+    def test_s33_the_version_is_shown(self):
+        from test_relevo import load_module
+        version = load_module().RELEVO_VERSION
+        rc, out, err = self.run_in("alice", ["--version"])
+        self.assertEqual((rc, out), (0, "relevo %s\n" % version))
+        rc, out, err = self.run_in("alice", ["status"])
+        self.assertIn("version:    %s\n" % version, out)
 
     def test_s23_a_hold_for_a_message_gone_from_the_mailbox_is_forgotten(self):
         self.hook_in("alice", "S1", "billing")
