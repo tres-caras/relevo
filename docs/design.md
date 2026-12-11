@@ -77,6 +77,10 @@ Body text, UTF-8, free form.
 - The whole file is at most 16384 bytes, and the body at most 7000 characters. `relevo send`
   refuses a longer body, so what is sent arrives whole. A longer body written by another
   client is cut at 7000 characters when shown, with a line saying so.
+- `relevo send` also refuses a body with a character the receiver removes before showing it
+  (the list in "Showing messages" below): it says which one and on what line, and changes
+  nothing itself. Otherwise the receiver would read a different text from the one the sender
+  confirmed. Newlines and tabs pass.
 
 ## Local state (receiver and sender)
 

@@ -346,6 +346,9 @@ An agent host (the program around the model) that integrates Relevo:
 - Commits use the name `relevo-<me>` and the email `<me>@relevo.invalid`: attribution comes
   from the signature, and no personal email lands in the mailbox history.
 - A body over 7000 characters is refused, so what is sent arrives whole.
+- A body with a character that a receiver removes (section 6, step 4) is refused too: what
+  the person confirmed is what the receiver shows. The client says which character and
+  where, and does not remove it on its own. Newlines and tabs pass.
 - **One to many.** There is no broadcast message. To send the same text to several people,
   the client writes one message per recipient, each with its own id, its own `to` and its
   own signature, and SHOULD put them in one change (one commit). Each copy is bound to one
