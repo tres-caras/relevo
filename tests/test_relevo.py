@@ -326,7 +326,12 @@ class TestReceiving(World):
         res = self.hook("bob")
         self.assertEqual(self.context(res), "")
         self.assertRegex(self.log("bob"), pending + r".*revoked")
-        later = self.send("carol", "bob", "carol after revocation\n")
+        # carol's own client refuses to sign with a revoked key (test_v2_81); another client, or an
+        # older one, might not, and the receiver must still reject it.
+        p = self.cli("carol", "send", "--to", "bob", "--level", "notify", input=b"carol after revocation\n")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("is revoked", p.stderr)
+        later = self.put("carol", "bob", "carol", body="carol after revocation\n")
         self.assertEqual(self.context(self.hook("bob")), "")
         self.assertRegex(self.log("bob"), later + r".*revoked")
         # Someone force-pushes a mailbox where the revocation never happened.

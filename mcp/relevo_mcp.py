@@ -236,9 +236,13 @@ def run_relevo(args, stdin=b"", timeout=90):
                        "not send it again until your user has checked the mailbox repository.")
         return 1, "Relevo did not finish in time; nothing more is known. Try again later."
     out = out.decode("utf-8", "replace")
+    lines = err.decode("utf-8", "replace").strip().splitlines()
     if p.returncode != 0:
-        lines = err.decode("utf-8", "replace").strip().splitlines()
         out = (out + "\n" + (lines[-1] if lines else "")).strip()
+    elif args[:1] == ["send"]:
+        # A send that went out with a warning (receivers will hold it unseen): the agent has to
+        # be able to tell its user. Only the client's own `warning:` lines, never other stderr.
+        out = "\n".join([out.strip()] + [l for l in lines if l.startswith("warning: ")])
     out = out.strip()
     # Message text is returned exactly as verified; only status and errors, which can carry
     # the mailbox URL, are masked.

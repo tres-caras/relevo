@@ -14,7 +14,7 @@ Tool | What it does | When the agent may call it
 ---|---|---
 `relevo_status` | what is set up, which mailbox and keys are pinned, how many messages wait or are held; never message text | any time
 `relevo_inbox` | fetches, verifies and returns new messages, framed as data (section 6 of `protocol.md`); marks them read | only when the person asks to read
-`relevo_send` | sends one message, or one per recipient (`bob,carol`, up to 20); `re` names the message it answers | only when the person asked for that message; the person confirms it in the host's dialog
+`relevo_send` | sends one message, or one per recipient (`bob,carol`, up to 20); `re` names the message it answers | only when the person asked for that message; the person confirms it in the host's dialog. The result names each id, and any warning (such as receivers holding the message until the sender's key is listed), for the agent to tell its person
 
 **Sending needs the person, every time.** `relevo_send` asks the host to show the person the
 exact recipients, level and whole text (MCP *elicitation*) and sends only if they accept.
