@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 PRINCIPAL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -527,6 +528,13 @@ def clean(text):
 _STRIP = re.compile(
     "[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e"
     "\u2060\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+_CONTROL_NAMES = {"\0": "NUL", "\b": "backspace", "\x0b": "vertical tab", "\f": "form feed",
+                  "\r": "carriage return", "\x1b": "escape", "\x7f": "delete", "\x85": "next line"}   # unnamed in unicodedata
+_HIDDEN_HINTS = {   # where a sender most likely got one without meaning to
+    "\r": "; Windows line endings (CR LF) put one at the end of each line: convert the text to plain newlines",
+    "\u200d": "; some emoji are built with it: write them without it, or in words",
+    "\ufeff": "; some editors put one at the start of a file (a byte order mark): save the text without it",
+}
 
 
 def parse_message(data):
@@ -2370,8 +2378,16 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
         raise Fail("the message must be UTF-8 text")
     if not body.strip():
         raise Fail("the message is empty")
-    if "\0" in body:
-        raise Fail("the message contains a NUL byte")
+    hidden = _STRIP.search(body)
+    if hidden:
+        # The receiver removes these (clean()), so the text would arrive different from the
+        # one the person confirmed. Refused, never changed quietly: the person fixes it.
+        ch = hidden.group()
+        name = unicodedata.name(ch, "").lower() or _CONTROL_NAMES.get(ch, "a control character")
+        raise Fail("the message has an invisible or control character, U+%04X (%s), on line %d. The "
+                   "receiver would remove it, so they would read a different text from the one you "
+                   "send. Only newlines and tabs are allowed%s."
+                   % (ord(ch), name, body.count("\n", 0, hidden.start()) + 1, _HIDDEN_HINTS.get(ch, "")))
     if not body.endswith("\n"):
         body += "\n"
     if len(body.strip("\n")) > BODY_CAP:

@@ -363,14 +363,19 @@ class Sessions(World2):
 
     def test_s27_the_first_words_are_short_and_clean(self):
         self.hook_in("alice", "S1", "billing")
-        body = "hola\u202e  \x1b[31mrojo\x1b[0m\n\n" + "palabra " * 20
+        body = "hola  \trojo\n\n" + "palabra " * 20
         rc, out, err = self.run_in("alice", ["send", "--to", "bob", "--level", "notify"], sid="S1", cwd="billing",
                                    input=body.encode())
         self.assertEqual(rc, 0, err)
         what = json.loads((self.tmp / "alice" / "sent.json").read_text())[self.sent_id(out)]["what"]
-        self.assertTrue(what.startswith("hola [31mrojo[0m palabra"), what)
+        self.assertTrue(what.startswith("hola rojo palabra"), what)
         self.assertLessEqual(len(what), 61)
         self.assertTrue(what.endswith("…"))
+        # `relevo send` now refuses invisible and control characters (test_20b); the record
+        # still cleans them, for a text that reaches it another way.
+        from test_relevo import load_module
+        what = load_module().first_words("hola\u202e  \x1b[31mrojo\x1b[0m\n\n" + "palabra " * 20)
+        self.assertTrue(what.startswith("hola [31mrojo[0m palabra"), what)
         self.assertNotRegex(what, "[\x00-\x1f\u202e]")
 
     def test_s28_state_from_0_5_still_works(self):
