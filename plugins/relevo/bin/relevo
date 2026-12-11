@@ -17,6 +17,7 @@ import os
 import random
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -2170,9 +2171,12 @@ def parse_ttl(s):
     return secs
 
 
-def build_commit(cfg, tip, files, message):
+def build_commit(cfg, tip, files, message, own_key="enforce"):
     """One signed commit on top of `tip`, built with plumbing and a temporary index
-    (nothing is checked out). `files` maps path -> bytes; each is a regular file."""
+    (nothing is checked out). `files` maps path -> bytes; each is a regular file.
+    `own_key` says what to do when the commit does not carry our own key: "enforce" stops
+    (messages), "warn" prints the reason and goes on (revocations, which receivers honour
+    whoever signed them)."""
     mb = cfg.mailbox
     me = cfg["me"]
     key = cfg["signing_key"]
@@ -2187,10 +2191,60 @@ def build_commit(cfg, tip, files, message):
                     git_dir=mb, env_extra=env)
         tree = run_git(["write-tree"], git_dir=mb, env_extra=env).strip()
         try:
-            return run_git(["commit-tree", "-S", "-p", tip, "-m", message, tree], git_dir=mb,
-                           cfg=["user.signingkey=%s" % key], env_extra=env, user_config=True).strip()
+            commit = run_git(["commit-tree", "-S", "-p", tip, "-m", message, tree], git_dir=mb,
+                             cfg=["user.signingkey=%s" % key], env_extra=env, user_config=True).strip()
         except GitError as e:
             raise Fail("could not sign the commit with %s (%s)" % (key, shown(e)))
+    try:
+        check_own_signature(cfg, commit)
+    except Fail as e:
+        if own_key != "warn":
+            raise
+        print("relevo: warning: %s" % shown(e).replace("Nothing was sent. ", "", 1), file=sys.stderr)
+        print("relevo: pushing anyway: a revocation counts whoever signed it", file=sys.stderr)
+    return commit
+
+
+def check_own_signature(cfg, commit):
+    """The commit we just signed must carry our own key, the one our line in allowed_signers
+    names. Signing goes through the user's git config, and a signing program set there
+    (gpg.ssh.program) may sign with a key of its own and ignore user.signingkey. Receivers
+    would then hold or reject every message, or the sender would be tied to a key that is not
+    only for Relevo. Checked before anything is pushed, the way a receiver checks it: with the
+    ssh-keygen from PATH and an allowed signers file that holds only our key."""
+    key = cfg["signing_key"]
+    if key.startswith("key::"):
+        toks = split_ws(key[5:])
+        if len(toks) < 2 or toks[0] not in KEY_TYPES or not key_blob_ok(toks[0], toks[1]):
+            raise Fail("cannot read the public key in the signing_key setting")
+        kt, kb = toks[0], toks[1]
+    else:
+        kt, kb = public_key_of(key)
+    want = fingerprint(kb)
+    raw = run_git(["cat-file", "commit", commit], git_dir=cfg.mailbox, binary=True) or b""
+    for line in raw.split(b"\n\n", 1)[0].split(b"\n"):
+        if line.startswith((b"gpgsig ", b"gpgsig-sha256 ")) and line.split(b" ", 1)[1].strip() != SSH_ARMOR:
+            raise Fail("the commit was not signed with an SSH key; nothing was sent")
+    with tempfile.TemporaryDirectory() as td:
+        signers = os.path.join(td, "allowed_signers")
+        with open(signers, "w") as f:
+            f.write(signer_line(cfg["me"], kt, kb) + "\n")
+        out = run_git(["log", "-1", "--format=%G?%x00%GF", commit], git_dir=cfg.mailbox,
+                      cfg=["gpg.ssh.allowedSignersFile=%s" % signers]).rstrip("\n").split("\0")
+    status, got = (out + ["", ""])[:2]
+    if status == "G" and got == want:
+        return
+    if status == "N":
+        what = "not at all"
+    elif got and got != want:
+        what = "with another key (%s)" % got
+    else:
+        what = "in a way that could not be checked"
+    raise Fail("the commit was signed %s, not with your Relevo key %s (%s). A signing program in "
+               "your git config (gpg.ssh.program) may use a key of its own, or the .pub file next "
+               "to your key may not match it. Nothing was sent. To have Relevo sign with ssh-keygen "
+               "in this mailbox only, run: git -C %s config gpg.ssh.program ssh-keygen"
+               % (what, want, key, shlex.quote(str(cfg.mailbox))))
 
 
 def landed(cfg, tip, files):
@@ -2208,7 +2262,7 @@ def landed(cfg, tip, files):
     return found or tip
 
 
-def publish(cfg, make_files, message, attempts=5):
+def publish(cfg, make_files, message, attempts=5, own_key="enforce"):
     """fetch -> build one signed commit -> push; on a rejected push, fetch and rebuild.
     The wait grows with each attempt, with jitter: against a hosted git server one attempt
     takes seconds, and writers that retry in step keep colliding. Before a retry, if what
@@ -2222,7 +2276,7 @@ def publish(cfg, make_files, message, attempts=5):
             if done:
                 return done, n - 1
             files = make_files(tip)
-            commit = build_commit(cfg, tip, files, message)
+            commit = build_commit(cfg, tip, files, message, own_key)
             run_git(["push", "--quiet", "origin", "%s:refs/heads/%s" % (commit, cfg["branch"])],
                     git_dir=cfg.mailbox, timeout=60, user_config=True)
             return commit, n
@@ -2773,7 +2827,7 @@ def cmd_revoke(args):
             text += "\n"
         return {REVOKED_PATH: (text + "".join("%s %s revoked-by-%s\n" % (t, b, cfg["me"]) for t, b in add)).encode()}
 
-    commit, _ = publish(cfg, make, "relevo: revoke %s" % label.replace("\n", " ")[:80])
+    commit, _ = publish(cfg, make, "relevo: revoke %s" % label.replace("\n", " ")[:80], own_key="warn")
     print("Pushed the revocation, commit %s." % commit)
     return 0
 
