@@ -7,6 +7,9 @@ checks run on the receiving side.
 > **Status: v0.6, early stage.** It works, and a first pilot with colleagues is being set
 > up ([pilot.md](docs/pilot.md)). It hasn't had an outside security review yet. Read the
 > limits below before you use it for anything that matters.
+>
+> **Looking for people to try it** with their own agent: see the
+> [pilot discussion](https://github.com/tres-caras/relevo/discussions/18).
 
 ## In three minutes
 
