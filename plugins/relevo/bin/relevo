@@ -1006,7 +1006,7 @@ def parse_sealed(plain, head):
         raise malformed
     if len(lines) < 7 or not all(re.fullmatch(r"[a-z]+: [!-~]+", l, re.ASCII) for l in lines[:5]):
         raise malformed
-    m = re.fullmatch(r"level: (.*)", lines[5])
+    m = re.fullmatch(r"level: ([^\r]*)", lines[5])
     if not m:
         raise malformed
     level = m.group(1)
@@ -1039,6 +1039,12 @@ def open_sealed(ctx, head):
     if rc != 0:
         if err == "age: error: no identity matched any of the recipients":
             raise Reject("not encrypted to your key", head["from"])
+        if err.startswith('age: error: reading "'):
+            # age could not use the receiver's own key file (damaged, an unexpected kind):
+            # nothing is wrong with the message, so it waits until the key changes
+            ctx.decrypt = dict(ctx.decrypt, problem="age could not use your key file %s; check it, or point "
+                               "Relevo at another one with `relevo set decrypt_key <path>`" % ident["path"])
+            return None
         if interactive and err.startswith(("age: error: failed to obtain passphrase",
                                            "age: error: failed to decrypt SSH key file")):
             # not given, or wrong: nothing is decided, and the next `relevo inbox` asks again

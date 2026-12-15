@@ -249,6 +249,26 @@ class TestEncrypted(SendWorld):
         self.forge({".relevo/revoked_keys": ("100644", b"x" * 300000)})
         self.send_fails("alice", "revoked_keys", "Nothing was sent")
 
+    def test_v3_18_a_damaged_key_file_locks_instead_of_rejecting(self):
+        self.set_format(3)
+        mid = self.send("alice", "bob", "con clave rota")
+        good = self.keys["bob"]
+        text = open(good).read().split("\n")
+        body = "".join(text[1:-2])
+        import base64
+        raw = bytearray(base64.b64decode(body))
+        raw[-1] ^= 0xff                      # the padding at the end of the private part
+        broken = self.tmp / "bob-broken"
+        broken.write_text(text[0] + "\n" + base64.b64encode(bytes(raw)).decode() + "\n" + text[-2] + "\n")
+        broken.chmod(0o600)
+        self.write_cfg("bob", decrypt_key=str(broken), poll_seconds=0)
+        out = self.hook("bob")
+        self.assertNotIn("con clave rota", json.dumps(out or {}))
+        st = json.loads((self.tmp / "bob" / "state.json").read_text())["seen"]
+        self.assertEqual(st["m2:" + mid]["status"], "locked")
+        self.write_cfg("bob", decrypt_key=good)
+        self.assertIn("con clave rota", self.context(self.hook("bob", HOOK_PROMPT)))
+
     def test_v3_15_status_and_set_decrypt_key(self):
         st = self.cli("bob", "status").stdout
         self.assertIn("reads 1, 2 and 3", st)
@@ -307,6 +327,7 @@ class TestSealedOrder(unittest.TestCase):
         self.assertIn("another message", reason(good.replace("relevo: 3", "relevo: 4") + "level: notify\n---\nx\n"))
         self.assertIn("another message", reason(good.replace("from: alice", "from: carol") + "level: act\n---\nx\n"))
         self.assertIn("level is not allowed", reason(good + "level: act\n---\nx\n"))
+        self.assertIn("malformed", reason(good + "level: notify\r\n---\nx\n"))
         self.assertEqual(reason(good + "level: notify\n---\nx\n"), "accepted")
 
 
