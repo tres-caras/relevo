@@ -161,3 +161,8 @@ Gaps, ambiguities and how the reader resolved them:
 - **Outputs the snapshot can't carry (§§5.10, 6.3).** `locked` must be "decided again when
   what made it locked changes", and §6.3 puts "came encrypted" in the delimiter. The CLI
   answer has no field for either, as with the earlier stateful points.
+
+Follow-up after a review (made by the session that owns the change, not from the spec
+alone): a sealed text whose first five lines are well-formed `key: value` lines but not the
+expected ones (for example `relevo: 4`, or a `mailbox` value that is not 32 hex) is now
+`sealed-mismatch`, not `bad-sealed`. §5.11 now says what "well-formed" means.

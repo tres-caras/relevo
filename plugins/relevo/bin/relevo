@@ -357,6 +357,24 @@ def parse_revoked(text):
     return keys, invalid
 
 
+def add_revocations(cfg, keys):
+    """Add `keys` to the local revocation list, which only grows. Under its own lock, and
+    re-read inside it, so two processes that add at the same time (a send, a hook, `relevo
+    revoke`) never undo each other. Returns the whole list, or None (nothing written) when
+    the file is now missing or has an invalid line."""
+    with open(str(cfg.home / "revoked.lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        if not cfg.revoked.is_file():
+            return None
+        local, bad = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace"))
+        if bad:
+            return None
+        merged = local + [k for k in keys if k not in local]
+        if merged != local:
+            atomic_write(cfg.revoked, "".join("%s %s\n" % k for k in merged))
+        return merged
+
+
 def public_key_of(path):
     """(keytype, b64) of the key at `path` (a .pub file, or a private key)."""
     path = str(path)
@@ -973,35 +991,39 @@ def seal_text(pin, frm, to, mid, level, body, re_id=None):
 def parse_sealed(plain, head):
     """The decrypted text, checked against the signed envelope it came in: a ciphertext
     copied into someone else's message, or to another reader, place or mailbox, does not
-    match. Returns head with level, re and body."""
+    match. In the order of protocol.md, section 5.11: the layout, then the binding, then the
+    level. Returns head with level, re and body."""
     frm = head["from"]
+    malformed = Reject("the encrypted text is malformed", frm)
     cut = plain.find(b"\0")
     if cut >= 0:
         if plain[cut:].strip(b"\0"):
-            raise Reject("the encrypted text is malformed", frm)
+            raise malformed
         plain = plain[:cut]
     try:
         lines = plain.decode("utf-8").split("\n")
     except UnicodeDecodeError:
-        raise Reject("the encrypted text is malformed", frm)
-    want = ["relevo: 3"] + ["%s: %s" % (k, head[k]) for k in ("mailbox", "from", "to", "id")]
+        raise malformed
     if len(lines) < 7 or not all(re.fullmatch(r"[a-z]+: [!-~]+", l, re.ASCII) for l in lines[:5]):
-        raise Reject("the encrypted text is malformed", frm)
-    if lines[:5] != want:
-        raise Reject("the encrypted text was written for another message", frm)
+        raise malformed
     m = re.fullmatch(r"level: (.*)", lines[5])
     if not m:
-        raise Reject("the encrypted text is malformed", frm)
-    if m.group(1) not in LEVELS:
-        raise Reject("level is not allowed (only notify, suggest)", frm)
-    head["level"] = m.group(1)
+        raise malformed
+    level = m.group(1)
     at = 6
-    m = re.fullmatch(r"re: (%s)" % ID_RE.pattern, lines[at], re.ASCII)
-    if m:
-        head["re"] = m.group(1)
+    rm = re.fullmatch(r"re: (%s)" % ID_RE.pattern, lines[at], re.ASCII)
+    if rm:
         at += 1
     if at >= len(lines) or lines[at] != "---":
-        raise Reject("the encrypted text is malformed", frm)
+        raise malformed
+    want = ["relevo: 3"] + ["%s: %s" % (k, head[k]) for k in ("mailbox", "from", "to", "id")]
+    if lines[:5] != want:
+        raise Reject("the encrypted text was written for another message", frm)
+    if level not in LEVELS:
+        raise Reject("level is not allowed (only notify, suggest)", frm)
+    head["level"] = level
+    if rm:
+        head["re"] = rm.group(1)
     head["body"] = "\n".join(lines[at + 1:])
     return head
 
@@ -1017,7 +1039,8 @@ def open_sealed(ctx, head):
     if rc != 0:
         if err == "age: error: no identity matched any of the recipients":
             raise Reject("not encrypted to your key", head["from"])
-        if interactive and "passphrase" in err:
+        if interactive and err.startswith(("age: error: failed to obtain passphrase",
+                                           "age: error: failed to decrypt SSH key file")):
             # not given, or wrong: nothing is decided, and the next `relevo inbox` asks again
             head["retry"] = True
             return None
@@ -1067,9 +1090,11 @@ def known_revocations(cfg, tip):
         if bad:
             raise Fail("the mailbox's revoked_keys can't be read or has an invalid line, so Relevo can't tell "
                        "which keys are revoked; not encrypting to anyone. Nothing was sent.")
-        merged = local + [k for k in remote if k not in local]
-        if merged != local:
-            atomic_write(cfg.revoked, "".join("%s %s\n" % k for k in merged))
+        if [k for k in remote if k not in local]:
+            merged = add_revocations(cfg, remote)
+            if merged is None:
+                raise Fail("your local revocation list changed and is now missing or invalid; not encrypting to "
+                           "anyone. Nothing was sent.")
             local = merged
     return set(local)
 
@@ -1276,9 +1301,11 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         if bad:
             res.blocked = "the mailbox's revoked_keys has an invalid line; nothing delivered"
             return res
-        merged = local + [k for k in remote if k not in local]   # grows only
-        if merged != local:
-            atomic_write(cfg.revoked, "".join("%s %s\n" % k for k in merged))
+        if [k for k in remote if k not in local]:   # grows only
+            merged = add_revocations(cfg, remote)
+            if merged is None:
+                res.blocked = "local revocation list changed and is now missing or invalid; nothing delivered"
+                return res
             local = merged
     revoked = set(local)
     revoked_fps = set(fingerprint(b) for t, b in revoked)
@@ -3148,8 +3175,8 @@ def cmd_revoke(args):
     if bad:
         # Rewriting the list would drop the line, and with it a revocation.
         raise Fail("your local revoked_keys (%s) has an invalid line; fix it by hand first" % cfg.revoked)
-    merged = local + [k for k in keys if k not in local]
-    atomic_write(cfg.revoked, "".join("%s %s\n" % k for k in merged))
+    if add_revocations(cfg, keys) is None:
+        raise Fail("your local revoked_keys (%s) is missing or has an invalid line; fix it by hand first" % cfg.revoked)
     print("Revoked locally.")
 
     def make(tip):

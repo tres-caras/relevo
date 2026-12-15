@@ -345,15 +345,16 @@ function parseSealed(sealed, envelope) {
     if (!MESSAGE_ID.test(field(lines[6], 're'))) return rejected('bad-sealed');
     separatorIndex += 1;
   }
+  // "Five well-formed header lines": `key: value`, a lowercase key, a value of printable
+  // ASCII without spaces. Whether they are the right lines is the binding check below.
   if (lines.length < separatorIndex + 1 || lines.slice(0, separatorIndex).some(line => line.includes('\r')) ||
-      lines[0] !== 'relevo: 3' || !MAILBOX_ID.test(mailbox) || !PRINCIPAL.test(from) ||
-      !PRINCIPAL.test(to) || !MESSAGE_ID.test(id) || !lines[5].startsWith('level: ') ||
+      !lines.slice(0, 5).every(line => /^[a-z]+: [!-~]+$/.test(line)) || !lines[5].startsWith('level: ') ||
       lines[separatorIndex] !== '---') {
     return rejected('bad-sealed');
   }
 
-  if (mailbox !== envelope.mailbox || from !== envelope.from || to !== envelope.to ||
-      id !== envelope.id) return rejected('sealed-mismatch');
+  if (lines[0] !== 'relevo: 3' || mailbox !== envelope.mailbox || from !== envelope.from ||
+      to !== envelope.to || id !== envelope.id) return rejected('sealed-mismatch');
   const level = field(lines[5], 'level');
   if (level !== 'notify' && level !== 'suggest') return rejected('bad-level');
   return { body: lines.slice(separatorIndex + 1).join('\n') };

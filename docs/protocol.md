@@ -309,7 +309,9 @@ failing step decides. Each outcome is one of: **accepted**, **expired**, **held*
     - A reader that can't tell a key it can use from one it can't before trying (a
       passphrase, a key type) MAY try and decide `locked` when age fails for that reason.
 11. Version 3: the sealed text, in this order: the padding and the layout of section 4.1
-    (`bad-sealed`, also when its first five lines are not five well-formed header lines);
+    (`bad-sealed`, also when its first five lines are not five well-formed header lines,
+    each `key: value` with a key of lowercase letters and a value of printable ASCII with no
+    space);
     those five lines equal the `relevo: 3` line and the envelope's `mailbox`, `from`, `to`
     and `id` lines, byte for byte (`sealed-mismatch`); a `level` line whose value is not
     `notify` or `suggest` (`bad-level`). Then: **accepted**, with the level, `re` and body

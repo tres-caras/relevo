@@ -290,5 +290,25 @@ class TestKeyKinds(unittest.TestCase):
             self.assertIn("key::", relevo.decrypt_identity(C(signing_key="key::ssh-ed25519 AAAA"))["problem"])
 
 
+class TestSealedOrder(unittest.TestCase):
+    def test_v3_21_layout_then_binding_then_level(self):
+        relevo = load_module()
+        head = {"mailbox": MAILBOX_ID, "from": "alice", "to": "bob", "id": "20261209T110000Z-a1b2c3d40000000c"}
+        good = "relevo: 3\nmailbox: %s\nfrom: alice\nto: bob\nid: %s\n" % (MAILBOX_ID, head["id"])
+
+        def reason(text):
+            try:
+                relevo.parse_sealed(text.encode(), dict(head))
+            except relevo.Reject as r:
+                return r.reason
+            return "accepted"
+        self.assertIn("malformed", reason(good + "level: act\nno separator\n"))
+        self.assertIn("malformed", reason(good.replace("from: alice", "from: carol") + "level: notify\nhola\n"))
+        self.assertIn("another message", reason(good.replace("relevo: 3", "relevo: 4") + "level: notify\n---\nx\n"))
+        self.assertIn("another message", reason(good.replace("from: alice", "from: carol") + "level: act\n---\nx\n"))
+        self.assertIn("level is not allowed", reason(good + "level: act\n---\nx\n"))
+        self.assertEqual(reason(good + "level: notify\n---\nx\n"), "accepted")
+
+
 if __name__ == "__main__":
     unittest.main()
