@@ -103,6 +103,8 @@ id: <32 lowercase hex characters>
 format: <1 to 4 digits, no leading zero>
 ```
 
+`format` is the format senders must use: `2` in the clear, `3` encrypted (section 4.1).
+
 The id comes from 16 random bytes. Each receiver pins it locally (`mailbox_id`) after
 comparing it with the id the team gave through another channel. **Messages are checked
 against the local pin, never against this file**, so changing the file changes nothing for
@@ -196,16 +198,73 @@ Body text, UTF-8.
 Everything that matters for security is inside the signed bytes: the mailbox, the
 recipient, the id and the times. That is what makes a copy useless anywhere else.
 
+### 4.1 Version 3: encrypted
+
+```
+relevo: 3
+mailbox: 7f3a0c1e9b2d4a6f8c0e1d3b5a7f9c2e
+from: alice
+to: bob
+id: 20261208T153000Z-1f2e3d4c5b6a7980
+expires: 2026-12-15T15:30:00Z
+created: 2026-12-08T15:30:00Z
+---
+-----BEGIN AGE ENCRYPTED FILE-----
+YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNzaC1lZDI1NTE5IFZrc2c5USBnTnph
+...
+-----END AGE ENCRYPTED FILE-----
+```
+
+- After the frozen envelope, exactly `created: <time>`, then `---`, then one
+  [age](https://age-encryption.org/v1) file in ASCII armor: the line
+  `-----BEGIN AGE ENCRYPTED FILE-----`, one or more lines of 1 to 64 characters of the
+  base64 alphabet (`=` included), the line `-----END AGE ENCRYPTED FILE-----`, and a final
+  `\n`. Nothing else. That is the shape a reader checks at step 7; age's own, stricter
+  armor rules (full 64-character lines but the last, padding only at the end) are applied
+  when it decrypts, and a file age refuses is rejected at step 10. The level, `re` and the
+  body are not in the clear.
+- **Encrypted to** the recipient's SSH keys (`ssh-ed25519`, `ssh-rsa`), using age's SSH
+  recipients: only the keys the sender trusts for `to` (section 8). Not to the sender. A
+  message of a 1:n send is encrypted to its own reader only.
+- **The sealed text** (what age encrypts) is UTF-8:
+
+  ```
+  relevo: 3
+  mailbox: <the envelope's mailbox>
+  from: <the envelope's from>
+  to: <the envelope's to>
+  id: <the envelope's id>
+  level: <notify | suggest>
+  re: <id>            (optional)
+  ---
+  <body>
+  ```
+
+  then zero or more NUL bytes (padding). A sender pads to a multiple of 512 bytes, so the
+  size of a message says less; a reader accepts any amount, including none. After the
+  first NUL byte only NUL bytes may follow, and the body ends there. The rest is parsed
+  like a version 2 file (section 4): UTF-8, lines that end in `\n`, each header line
+  exactly `key: value`, in this order, `re` at most once and in the id form, the body
+  everything after the `---` line (possibly empty). The first five lines must equal the
+  `relevo: 3` line and the envelope's `mailbox`, `from`, `to` and `id` lines byte for byte.
+- **Signed after encryption.** The `.sig` is the same `relevo-msg` signature as version 2,
+  over the exact bytes of the whole file, ciphertext included. The receiver checks it
+  before decrypting anything. The sealed text repeats `mailbox`, `from`, `to` and `id`, so
+  a ciphertext copied into someone else's signed message, or to another reader, place or
+  mailbox, does not match and is rejected: without that, anyone who can sign could put
+  their name on another person's words. `docs/encryption.md` says why this order.
+
 ## 5. Verifying a message (the client)
 
 For each `msg/<me>/<name>.md` the receiver has not decided yet, in this order. The first
 failing step decides. Each outcome is one of: **accepted**, **expired**, **held**,
-**newer**, **rejected** (with a reason).
+**newer**, **locked**, **rejected** (with a reason).
 
 1. `<name>` matches the id regex. The `.md` and the `.sig` are both regular files (git mode
    `100644`), within 16384 and 8192 bytes. Otherwise: rejected.
 2. The envelope parses strictly (section 4). The first line is `relevo: <n>` with `n ≥ 2`.
-   Otherwise: rejected.
+   Otherwise: rejected. If the receiver has a floor (`min_format`) and `n` is below it:
+   rejected (`min_format 3` refuses everything in the clear).
 3. The signature verifies for the principal named in `from`, against the effective signers
    for namespace `relevo-msg`, with the revocation list applied:
    `ssh-keygen -Y verify -n relevo-msg -I <from> -f <effective> -r <revoked> -s <sig> < <md>`.
@@ -223,19 +282,44 @@ failing step decides. Each outcome is one of: **accepted**, **expired**, **held*
 5. `to` equals the receiver's principal; `mailbox` equals the receiver's **local pin**;
    `id` equals `<name>`, and the file sits at exactly `msg/<to>/<id>.md`. Otherwise:
    rejected. If the local pin is missing or malformed, no message is delivered at all.
-6. If the version is greater than 2: **expired** if `now ≥ expires`, otherwise **newer** (the
+6. If the version is greater than 3: **expired** if `now ≥ expires`, otherwise **newer** (the
    person is told that a message needs a newer client). Nothing from it is shown either way,
-   and steps 7 to 9 don't apply: the rest of a newer format is not read.
-7. The rest of version 2 parses strictly. Otherwise: rejected.
+   and steps 7 to 11 don't apply: the rest of a newer format is not read. (A reader that
+   does not implement version 3 treats it the same way.)
+7. The rest of the version parses strictly: version 2 as in section 4, version 3 as in
+   section 4.1 (`created`, `---`, the armor). Otherwise: rejected (`bad-header` for the
+   lines before the armor, `bad-level` for a version 2 level, `bad-ciphertext` for the
+   armor).
 8. `created` is at most 300 seconds after `now`; `expires` is after `created` and at most
    30 days (2592000 seconds) after it, both bounds included. Otherwise: rejected, even if
    the message has also expired. Times are whole seconds in UTC; a date that does not exist
    (February 30th, hour 24, second 60) does not match the time format.
-9. If `now ≥ expires`: **expired**, not shown. Otherwise: **accepted**.
+9. If `now ≥ expires`: **expired**, not shown. An expired version 3 message is never
+   decrypted. Otherwise, version 2 is **accepted**.
+10. Version 3: decrypt with the receiver's private key.
+    - The receiver has no key it can use here (no key file, a type age can't decrypt with,
+      a passphrase and nobody to type it, no age program): **locked**. It is kept and never
+      shown, and decided again when what made it locked changes, or once it has expired.
+      It is not a rejection: nothing is wrong with the message.
+    - No key of the receiver's opens it (it was not encrypted to them): rejected
+      (`not-for-my-key`). The reader learns this from age, which reports
+      `no identity matched any of the recipients`.
+    - age can't decrypt it for any other reason (malformed, tampered): rejected
+      (`bad-ciphertext`). age's error text is never shown: it can quote the file.
+    - A reader that can't tell a key it can use from one it can't before trying (a
+      passphrase, a key type) MAY try and decide `locked` when age fails for that reason.
+11. Version 3: the sealed text, in this order: the padding and the layout of section 4.1
+    (`bad-sealed`, also when its first five lines are not five well-formed header lines);
+    those five lines equal the `relevo: 3` line and the envelope's `mailbox`, `from`, `to`
+    and `id` lines, byte for byte (`sealed-mismatch`); a `level` line whose value is not
+    `notify` or `suggest` (`bad-level`). Then: **accepted**, with the level, `re` and body
+    from the sealed text.
 
 **Replay.** The receiver records every decided id. An id is shown at most once. A copy of a
 real message under another path, another recipient or another mailbox fails step 5. A
-receiver MAY set a floor (`min_format 2`) below which older formats are rejected outright.
+receiver MAY set a floor, a whole number from 1 to the highest version it reads
+(`min_format 2`, or `min_format 3` to accept only encrypted messages), below which older
+formats are rejected outright. The floor only goes up.
 
 **What the client must not do.**
 
@@ -265,8 +349,8 @@ When the client hands accepted messages to a model, it MUST:
 2. **Wrap each body in a delimiter the body can't close**: a tag with a random suffix of at
    least 48 bits, drawn after the bodies are known and not contained in any of them.
 3. **Put the verified facts in the delimiter**, not in the body: `from` (the verified
-   principal), `to`, `level`, `id`, `created`, `expires`, the signer's fingerprint, and
-   `re` when there is one. A note in the client's own words MAY follow the delimiter, such
+   principal), `to`, `level`, `id`, `created`, `expires`, the signer's fingerprint, `re`
+   when there is one, and that it came encrypted (version 3). A note in the client's own words MAY follow the delimiter, such
    as which of the person's own messages this one answers and where that was sent from.
 4. **Clean the body**: remove C0 controls except newline and tab, DEL, C1 controls, bidi
    controls (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069), zero-width characters
@@ -337,7 +421,17 @@ An agent host (the program around the model) that integrates Relevo:
   `.md` and `.sig` in one change. With git it is one signed commit, pushed; on a rejected
   push it fetches, rebuilds and re-signs, with a growing random wait, at most 5 attempts.
 - **Sender floor.** When it sends, the client raises its floor to the `format` the mailbox
-  asks for, if it can send that format, and never sends an older one. A format it can't send stops
+  asks for, if it can send that format, and never sends an older one. With `format: 3` it
+  encrypts every message, and once it has, it never sends in the clear to that mailbox
+  again. A client MAY encrypt a single message when the mailbox does not ask for it
+  (`relevo send --encrypt`); that does not raise the floor.
+- **Encrypting (version 3).** The client encrypts to the recipient's keys as the sender
+  sees them: keys under `to` that are in the sender's pinned list **and** in the mailbox's
+  current `.relevo/allowed_signers`, revoked nowhere the sender knows of, and of a type age
+  can encrypt to (`ssh-ed25519`, `ssh-rsa`). A key that is only in the mailbox's list is
+  never used: any writer could add one under someone else's name. If no key qualifies,
+  nothing is sent; there is no falling back to the clear. Encryption happens before
+  signing, and the file, ciphertext included, must stay within 16384 bytes. A format it can't send stops
   sending ("update Relevo") without raising the floor: if the mailbox later goes back to a
   format it can send, it sends again, never below the floor.
 - **A lost answer.** If a push may have gone through but its answer was lost, the client
@@ -369,7 +463,9 @@ There are three conformance classes. A product says which ones it implements.
 - **Reader.** Sections 3 to 6. Checked by the test vectors in `conformance/vectors/`: each
   vector is a mailbox state, a receiver configuration and the expected outcome for each
   message. A reader passes when it produces the same outcome (and, for rejections, the same
-  reason code) for every vector. See `conformance/README.md`.
+  reason code) for every vector. See `conformance/README.md`. A reader that does not
+  implement version 3 still passes the vectors of versions 2 and 4; it says so, and every
+  version 3 message is `newer` for it.
 - **Sender.** Section 8. Checked by sending to a reference reader and getting `accepted`.
   The sender floor and the lost-answer rule are covered by the reference client's own tests
   (`tests/test_v2_send.py`, `tests/test_fanout.py`); there are no sender vectors yet.
@@ -423,7 +519,8 @@ already has.
   it. The reference client's doorbell and its format 1 compatibility are described there
   and in `design.md`. Where they differ, `format-v2.md` describes
   the reference client and this document describes the protocol.
-- `encryption.md` is a proposal for encrypted messages; it is not part of version 1.
+- `encryption.md` is the design record of version 3 (encrypted messages): the choice of
+  age, the order of signing and encrypting, and what stays visible.
 - `sessions.md` describes how the reference clients send a reply back to the session that
   asked (the `re` header and local routing).
 

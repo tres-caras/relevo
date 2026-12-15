@@ -130,8 +130,8 @@ class TestSendV2(SendWorld):
         self.send_fails("alice", OTHER_ID, MAILBOX_ID, "reset-mailbox-id")
 
     def test_v2_66_an_unknown_format_or_a_malformed_file_stops_sending(self):
-        self.set_format(3)
-        self.send_fails("alice", "format 3", "update Relevo")
+        self.set_format(4)
+        self.send_fails("alice", "format 4", "update Relevo")
         self.set_format(None, raw=b"relevo-mailbox: 2\nid: %s\nformat: dos\n" % MAILBOX_ID.encode())
         self.send_fails("alice", "malformed")
         self.set_format(None, raw=b"cualquier cosa\n")
@@ -169,7 +169,7 @@ class TestSendV2(SendWorld):
         self.assertIn("con piso 2", self.context(self.hook("bob")))
 
     def test_v2_70_a_bad_sender_format_in_the_config_fails_closed(self):
-        for bad in (3, 0, "2", True):
+        for bad in (4, 0, "2", True):
             self.write_cfg("alice", sender_format=bad)
             p = self.cli("alice", "send", "--to", "bob", "--level", "notify", input=b"x\n")
             self.assertNotEqual(p.returncode, 0)

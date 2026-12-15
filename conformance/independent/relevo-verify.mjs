@@ -20,6 +20,11 @@ const KEY_TYPES = new Set([
   'ssh-rsa',
 ]);
 const SIGNATURE_START = Buffer.from('-----BEGIN SSH SIGNATURE-----');
+const ARMOR_BEGIN = '-----BEGIN AGE ENCRYPTED FILE-----';
+const ARMOR_END = '-----END AGE ENCRYPTED FILE-----';
+const ARMOR_LINE = /^[A-Za-z0-9+/=]{1,64}$/u;
+const DECRYPT_KEY_TYPES = new Set(['ssh-ed25519', 'ssh-rsa']);
+const NO_MATCHING_IDENTITY = 'age: error: no identity matched any of the recipients';
 const NAMESPACE = 'relevo-msg';
 const MAX_MAILBOX_LIST_BYTES = 262144;
 const FIVE_MINUTES = 5 * 60 * 1000;
@@ -34,6 +39,14 @@ function sshKeygen(args, input) {
     env: { ...process.env, LC_ALL: 'C' },
   });
   if (result.error || result.signal) throw new Error('Could not run ssh-keygen');
+  return result;
+}
+
+// Section 5.10: run age with fixed arguments; its stderr is only matched, never shown.
+function age(args, input) {
+  const result = spawnSync('age', args, { input, env: { ...process.env, LC_ALL: 'C' } });
+  if (result.error?.code === 'ENOENT') return null;
+  if (result.error || result.signal) throw new Error('Could not run age');
   return result;
 }
 
@@ -237,9 +250,14 @@ function checkAddress(envelope, path, receiver) {
   return null;
 }
 
+// Section 5.2: a receiver's floor rejects older formats after the envelope parses.
+function checkMinFormat(envelope, minFormat) {
+  return minFormat !== undefined && envelope.version < minFormat ? 'below-min-format' : null;
+}
+
 // Section 5.6: decide newer formats without parsing their remaining fields.
 function checkNewerVersion(envelope, now) {
-  if (envelope.version === 2) return null;
+  if (envelope.version <= 3) return null;
   if (now >= envelope.expires) return { outcome: 'expired', reason: null };
   return { outcome: 'newer', reason: null };
 }
@@ -264,6 +282,20 @@ function parseVersionTwo(lines) {
   return { created, body: lines.slice(separatorIndex + 1).join('\n') };
 }
 
+// Sections 4.1 and 5.7: version 3 has only `created` and `---` in the clear, then the armor.
+function parseVersionThree(lines) {
+  const created = utcMillis(field(lines[6], 'created'));
+  if (!Number.isFinite(created) || lines[7] !== '---') return rejected('bad-header');
+
+  const armor = lines.slice(8);
+  const last = armor.length - 1;
+  if (armor.length < 4 || armor[0] !== ARMOR_BEGIN || armor[last - 1] !== ARMOR_END ||
+      armor[last] !== '' || !armor.slice(1, last - 1).every(line => ARMOR_LINE.test(line))) {
+    return rejected('bad-ciphertext');
+  }
+  return { created, armor: armor.join('\n') };
+}
+
 // Section 5.8: validate creation skew and lifetime before checking expiry.
 function checkTimes(created, expires, now) {
   if (created - now > FIVE_MINUTES) return rejected('future-created');
@@ -277,6 +309,56 @@ function decideVersionTwo(message, expires, now) {
   return { outcome: 'accepted', reason: null, body: cleanBody(message.body) };
 }
 
+// Section 5.10: decrypt with the receiver's key, or decide why it cannot be decrypted.
+function decryptVersionThree(armor, paths) {
+  if (!paths.decryptKey) return { outcome: 'locked', reason: null };
+  const publicKey = sshKeygen(['-y', '-P', '', '-f', paths.decryptKey]);
+  if (publicKey.status !== 0 || !DECRYPT_KEY_TYPES.has(publicKey.stdout.split(' ')[0])) {
+    return { outcome: 'locked', reason: null };
+  }
+
+  const result = age(['-d', '-i', paths.decryptKey], armor);
+  if (!result) return { outcome: 'locked', reason: null };
+  if (result.status === 0) return { sealed: result.stdout };
+  const errors = result.stderr.toString('utf8').split('\n');
+  return rejected(errors.includes(NO_MATCHING_IDENTITY) ? 'not-for-my-key' : 'bad-ciphertext');
+}
+
+// Sections 4.1 and 5.11: parse the sealed text and bind it to the signed envelope.
+function parseSealed(sealed, envelope) {
+  const nul = sealed.indexOf(0);
+  if (nul !== -1 && sealed.subarray(nul).some(byte => byte !== 0)) return rejected('bad-sealed');
+  let text;
+  try {
+    text = UTF8.decode(nul === -1 ? sealed : sealed.subarray(0, nul));
+  } catch {
+    return rejected('bad-sealed');
+  }
+
+  const lines = text.split('\n');
+  const mailbox = field(lines[1], 'mailbox');
+  const from = field(lines[2], 'from');
+  const to = field(lines[3], 'to');
+  const id = field(lines[4], 'id');
+  let separatorIndex = 6;
+  if (lines[6]?.startsWith('re: ')) {
+    if (!MESSAGE_ID.test(field(lines[6], 're'))) return rejected('bad-sealed');
+    separatorIndex += 1;
+  }
+  if (lines.length < separatorIndex + 1 || lines.slice(0, separatorIndex).some(line => line.includes('\r')) ||
+      lines[0] !== 'relevo: 3' || !MAILBOX_ID.test(mailbox) || !PRINCIPAL.test(from) ||
+      !PRINCIPAL.test(to) || !MESSAGE_ID.test(id) || !lines[5].startsWith('level: ') ||
+      lines[separatorIndex] !== '---') {
+    return rejected('bad-sealed');
+  }
+
+  if (mailbox !== envelope.mailbox || from !== envelope.from || to !== envelope.to ||
+      id !== envelope.id) return rejected('sealed-mismatch');
+  const level = field(lines[5], 'level');
+  if (level !== 'notify' && level !== 'suggest') return rejected('bad-level');
+  return { body: lines.slice(separatorIndex + 1).join('\n') };
+}
+
 // Section 6.4: preserve tabs, line feeds, and all other permitted body characters.
 function cleanBody(body) {
   return body.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, '');
@@ -287,6 +369,8 @@ function verifyMessage(relativePath, file, signature, receiver, now, trust, path
   if (fileError) return rejected(fileError);
   const envelope = parseEnvelope(file.bytes);
   if (!envelope) return rejected('bad-envelope');
+  const floorError = checkMinFormat(envelope, receiver.min_format);
+  if (floorError) return rejected(floorError);
   const signer = verifySignature(file.bytes, signature.bytes, envelope.from, trust, paths);
   if (signer.outcome) return { outcome: signer.outcome, reason: signer.reason };
   const revoked = checkLocalRevocation(signer.fingerprint, trust);
@@ -296,11 +380,24 @@ function verifyMessage(relativePath, file, signature, receiver, now, trust, path
 
   const envelopeOutcome = checkNewerVersion(envelope, now);
   if (envelopeOutcome) return envelopeOutcome;
-  const message = parseVersionTwo(envelope.lines);
+  if (envelope.version === 2) {
+    const message = parseVersionTwo(envelope.lines);
+    if (message.outcome) return message;
+    const timeOutcome = checkTimes(message.created, envelope.expires, now);
+    if (timeOutcome) return timeOutcome;
+    return decideVersionTwo(message, envelope.expires, now);
+  }
+
+  const message = parseVersionThree(envelope.lines);
   if (message.outcome) return message;
   const timeOutcome = checkTimes(message.created, envelope.expires, now);
   if (timeOutcome) return timeOutcome;
-  return decideVersionTwo(message, envelope.expires, now);
+  if (now >= envelope.expires) return { outcome: 'expired', reason: null };
+  const decrypted = decryptVersionThree(message.armor, paths);
+  if (decrypted.outcome) return decrypted;
+  const sealed = parseSealed(decrypted.sealed, envelope);
+  if (sealed.outcome) return sealed;
+  return { outcome: 'accepted', reason: null, body: cleanBody(sealed.body) };
 }
 
 function readVector({ receiver, mailbox }) {
@@ -317,6 +414,12 @@ function readVector({ receiver, mailbox }) {
   if (!PRINCIPAL.test(receiver.me ?? '') || !Number.isFinite(now)) {
     throw new Error('Invalid receiver principal or time');
   }
+  if (receiver.min_format !== undefined && !Number.isInteger(receiver.min_format)) {
+    throw new Error('Invalid receiver format floor');
+  }
+  if (receiver.decrypt_key !== undefined && typeof receiver.decrypt_key !== 'string') {
+    throw new Error('Invalid receiver decryption key');
+  }
 
   const directory = mkdtempSync(join(tmpdir(), 'relevo-verify-'));
   try {
@@ -324,7 +427,9 @@ function readVector({ receiver, mailbox }) {
       effective: join(directory, 'allowed_signers'),
       revoked: join(directory, 'revoked_keys'),
       signature: join(directory, 'message.sig'),
+      decryptKey: receiver.decrypt_key === undefined ? null : join(directory, 'decrypt_key'),
     };
+    if (paths.decryptKey) writeFileSync(paths.decryptKey, receiver.decrypt_key, { mode: 0o600 });
     writeFileSync(paths.effective, trust.effectiveText);
     writeFileSync(paths.revoked, Array.from(trust.revoked.values(), key => `${key}\n`).join(''));
 

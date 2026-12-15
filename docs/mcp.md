@@ -6,7 +6,8 @@ Claude Code and others. It is a thin layer over the same client the Claude Code 
 the server's and never the model's. A message sent from Codex is read by Claude Code, and
 the other way around; `conformance/agent-checks.md` records both directions.
 
-Python 3 and the standard library only, plus `git` and `ssh-keygen`.
+Python 3 and the standard library only, plus `git` and `ssh-keygen`, and `age` to send or
+read encrypted messages ([encryption.md](encryption.md)).
 
 ## What it offers
 
@@ -14,7 +15,7 @@ Tool | What it does | When the agent may call it
 ---|---|---
 `relevo_status` | what is set up, which mailbox and keys are pinned, how many messages wait or are held; never message text | any time
 `relevo_inbox` | fetches, verifies and returns new messages, framed as data (section 6 of `protocol.md`); marks them read | only when the person asks to read
-`relevo_send` | sends one message, or one per recipient (`bob,carol`, up to 20); `re` names the message it answers | only when the person asked for that message; the person confirms it in the host's dialog. The result names each id, and any warning (such as receivers holding the message until the sender's key is listed), for the agent to tell its person
+`relevo_send` | sends one message, or one per recipient (`bob,carol`, up to 20); `re` names the message it answers; `encrypt: true` encrypts it to the recipient's keys (format 3), and the dialog says so. A mailbox that asks for format 3 encrypts every message anyway | only when the person asked for that message; the person confirms it in the host's dialog. The result names each id, and any warning (such as receivers holding the message until the sender's key is listed), for the agent to tell its person
 
 **Sending needs the person, every time.** `relevo_send` asks the host to show the person the
 exact recipients, level and whole text (MCP *elicitation*) and sends only if they accept.
@@ -40,6 +41,11 @@ and the message leaves only after the person chooses "True".
 through it is noted locally as sent from that session, and a reply to it (one that names it
 in `re`) is labelled for that session in `relevo_inbox`, and held for it by the Claude Code
 plugin's hooks of the same person for a while ([sessions.md](sessions.md)).
+
+**Encrypted messages.** `relevo_inbox` decrypts format 3 messages with the person's key
+file, as the plugin does. The server has no terminal, so a key with a passphrase can't be
+used here: those messages wait, unread, and `relevo_status` and `relevo_inbox` say why;
+the person reads them with `relevo inbox` in a terminal.
 
 **Reading through MCP.** `relevo_inbox` marks messages as read once it hands them to the
 host. If the host drops the tool result before the person sees it, those messages are not

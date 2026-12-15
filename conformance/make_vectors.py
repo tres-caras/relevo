@@ -9,6 +9,10 @@ published on purpose; never use them for anything else.
 Ed25519 SSH signatures are deterministic, so running this again with the same keys gives
 the same files. Only the public keys are in the repository: without the private ones, this
 script creates a new key set, and every vector changes (the outcomes stay the same).
+
+The format 3 vectors (encrypted, at the end) are sent to `dave`, whose private key IS in the
+repository: a reader needs it to decrypt them. age encryption is randomized, so those vectors
+change on every run (the outcomes stay the same). They need `age` on PATH.
 """
 import base64
 import json
@@ -137,6 +141,10 @@ def out(outcome):
 
 def ensure_keys():
     KEYS.mkdir(exist_ok=True)
+    if not (KEYS / "dave").exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C",
+                        "relevo-conformance-dave DECRYPTION TEST KEY, PUBLISHED ON PURPOSE",
+                        "-f", str(KEYS / "dave")], check=True)
     if all((KEYS / n).exists() for n in ("alice", "bob", "carol")):
         return
     for n in ("alice", "bob", "carol"):
@@ -212,9 +220,9 @@ def build():
            "An alice line with a forbidden option is ignored when receiving, so her key is not effective.",
            base_mailbox(allowed=allowed) + pair(mid, d, sign(d, "alice")), {mid + ".md": out("held")})
 
-    mid, d = message(version=3, rest="created: %s\nlevel: notify\npriority: high\n---\n" % stamp(NOW))
+    mid, d = message(version=4, rest="created: %s\nlevel: notify\npriority: high\n---\n" % stamp(NOW))
     vector("newer-version", "5.6",
-           "relevo: 3 with a good envelope and signature: newer (the person is told to update).",
+           "relevo: 4 with a good envelope and signature: newer (the person is told to update).",
            base_mailbox() + pair(mid, d, sign(d, "alice")), {mid + ".md": out("newer")})
 
     # ---- rejected: files and names -----------------------------------------------------
@@ -320,7 +328,7 @@ def build():
     vector("reject-other-mailbox", "5.5", "A real message signed for another team's mailbox, replayed here.",
            base_mailbox() + pair(mid, d, sign(d, "alice")), {mid + ".md": rej("other-mailbox")})
 
-    mid, d = message(mailbox=OTHER, version=3, rest="created: %s\nlevel: notify\n---\n" % stamp(NOW))
+    mid, d = message(mailbox=OTHER, version=4, rest="created: %s\nlevel: notify\n---\n" % stamp(NOW))
     vector("reject-newer-other-mailbox", "5.6",
            "A newer-format message for another mailbox is an ordinary rejection, not a notice.",
            base_mailbox() + pair(mid, d, sign(d, "alice")), {mid + ".md": rej("other-mailbox")})
@@ -405,7 +413,7 @@ def build():
            files + pair(mid, d, sign(d, "alice")), {mid + ".md": ok()})
 
     c = NOW - timedelta(days=10)
-    mid, d = message(version=3, created=c, expires=c + timedelta(days=7),
+    mid, d = message(version=4, created=c, expires=c + timedelta(days=7),
                      rest="created: %s\nlevel: notify\n---\n" % stamp(c))
     vector("expired-newer-version", "5.6",
            "A newer-format message that has expired is expired, not newer: no update notice for it.",
@@ -459,9 +467,144 @@ def build():
            {m1 + ".md": ok("first\n"), m2 + ".md": rej("wrong-signer"), m3 + ".md": ok("third\n")})
 
 
+# ---- format 3: encrypted (docs/encryption.md) --------------------------------------------
+
+def encrypt(plain, *names):
+    with tempfile.TemporaryDirectory() as d:
+        rf = Path(d) / "r"
+        rf.write_text("".join("%s %s\n" % pub(n) for n in names))
+        return subprocess.run(["age", "-e", "-a", "-R", str(rf)], input=plain, check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode()
+
+
+def sealed_text(frm="alice", to="dave", mid=None, level="notify", body="The staging password rotated.\n",
+                mailbox=PIN, re_id=None, head=None, pad=True):
+    text = head if head is not None else "relevo: 3\nmailbox: %s\nfrom: %s\nto: %s\nid: %s\nlevel: %s\n%s---\n" % (
+        mailbox, frm, to, mid, level, "re: %s\n" % re_id if re_id else "")
+    data = (text + body).encode("utf-8")
+    return data + b"\0" * (-len(data) % 512 if pad else 0)
+
+
+def message3(frm="alice", to="dave", mid=None, created=None, expires=None, armor=None, rest=None,
+             mailbox=PIN, **sealed):
+    """A format 3 file: the envelope, `created`, `---`, then the age armor (by default the
+    sealed text for this same message, encrypted to dave)."""
+    created = created or NOW - timedelta(hours=1)
+    expires = expires or created + timedelta(days=7)
+    mid = mid or new_id(created)
+    if armor is None:
+        armor = encrypt(sealed_text(frm=frm, to=to, mid=mid, mailbox=mailbox, **sealed), "dave")
+    env = "relevo: 3\nmailbox: %s\nfrom: %s\nto: %s\nid: %s\nexpires: %s\n" % (mailbox, frm, to, mid, stamp(expires))
+    r = rest if rest is not None else "created: %s\n---\n" % stamp(created)
+    return mid, (env + r + armor).encode("utf-8")
+
+
+def dave_receiver(decrypt=True, min_format=None):
+    r = receiver(me="dave")
+    if decrypt:
+        r["decrypt_key"] = (KEYS / "dave").read_text()
+    if min_format:
+        r["min_format"] = min_format
+    return r
+
+
+def build3():
+    mb = base_mailbox(allowed=signers("alice", "bob", "carol", "dave"))
+    body = "The staging password rotated.\n"
+
+    mid, d = message3()
+    vector("accept-encrypted", "5.10", "A format 3 message, encrypted to dave's key: decrypted and accepted.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": ok(body)}, recv=dave_receiver())
+
+    answered = "20261209T090000Z-0f0e0d0c0b0a0908"
+    mid, d = message3(level="suggest", re_id=answered, body="Rotate yours too.\n")
+    vector("accept-encrypted-reply", "5.10", "Level and `re` travel inside the encrypted text. Accepted.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": ok("Rotate yours too.\n")},
+           recv=dave_receiver())
+
+    mid, d = message3(armor=encrypt(b"x", "dave").replace("BEGIN", "START"))
+    vector("reject-encrypted-not-armor", "5.7", "After `---`, a format 3 file holds one age file in ASCII armor.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": rej("bad-ciphertext")},
+           recv=dave_receiver())
+
+    mid, d = message3(rest="created: %s\nlevel: notify\n---\n" % stamp(NOW - timedelta(hours=1)))
+    vector("reject-encrypted-level-outside", "5.7",
+           "In format 3 the level is inside the encrypted text: a `level` line in the header is refused.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": rej("bad-header")}, recv=dave_receiver())
+
+    c = NOW - timedelta(days=10)
+    garbage = "-----BEGIN AGE ENCRYPTED FILE-----\nbm90IGFuIGFnZSBmaWxl\n-----END AGE ENCRYPTED FILE-----\n"
+    mid, d = message3(created=c, expires=c + timedelta(days=7), armor=garbage)
+    vector("expired-encrypted-never-decrypted", "5.9",
+           "An expired format 3 message is expired: it is not decrypted, so its broken ciphertext does not matter.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": out("expired")}, recv=dave_receiver())
+
+    mid, d = message3(armor=garbage)
+    vector("reject-encrypted-garbage", "5.10", "Armor that is not an age file: rejected, could not be decrypted.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": rej("bad-ciphertext")},
+           recv=dave_receiver())
+
+    mid = new_id()
+    _, d = message3(mid=mid, armor=encrypt(sealed_text(mid=mid), "carol"))
+    vector("reject-encrypted-to-another-key", "5.10",
+           "Encrypted to carol's key, addressed to dave: dave's key opens nothing, so it is rejected.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": rej("not-for-my-key")}, recv=dave_receiver())
+
+    mid, d = message3()
+    vector("locked-no-decryption-key", "5.10",
+           "A good format 3 message, but the receiver has no key it can decrypt with here: locked, kept, not shown.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": out("locked")},
+           recv=dave_receiver(decrypt=False))
+
+    # Ciphertext copied: alice's sealed text, taken into a message carol signs as her own.
+    stolen = new_id()
+    armor = encrypt(sealed_text(mid=stolen), "dave")
+    mid = new_id()
+    _, d = message3(frm="carol", mid=mid, armor=armor)
+    vector("reject-encrypted-copied-ciphertext", "5.10",
+           "carol re-signs alice's ciphertext under her own name: the sealed from/id do not match the envelope.",
+           mb + pair(mid, d, sign(d, "carol"), to="dave"), {mid + ".md": rej("sealed-mismatch")},
+           recv=dave_receiver())
+
+    mid = new_id()
+    _, d = message3(mid=mid, armor=encrypt(sealed_text(mid=mid, mailbox=OTHER), "dave"))
+    vector("reject-encrypted-sealed-other-mailbox", "5.10",
+           "The envelope names this mailbox but the sealed text another one: rejected.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": rej("sealed-mismatch")}, recv=dave_receiver())
+
+    mid = new_id()
+    _, d = message3(mid=mid, armor=encrypt(sealed_text(mid=mid, level="act"), "dave"))
+    vector("reject-encrypted-level-act", "5.10", "Inside the encrypted text, only notify and suggest are levels.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": rej("bad-level")}, recv=dave_receiver())
+
+    mid = new_id()
+    _, d = message3(mid=mid, armor=encrypt(sealed_text(mid=mid) + b"x", "dave"))
+    vector("reject-encrypted-bad-padding", "5.10", "After the first NUL byte, only NUL bytes may follow.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": rej("bad-sealed")}, recv=dave_receiver())
+
+    mid = new_id()
+    _, d = message3(mid=mid, armor=encrypt(b"just some text\n", "dave"))
+    vector("reject-encrypted-no-sealed-header", "5.10", "The decrypted text must start with the sealed header.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": rej("bad-sealed")}, recv=dave_receiver())
+
+    mid = new_id()
+    _, d = message3(mid=mid, armor=encrypt(sealed_text(mid=mid, pad=False), "dave"))
+    vector("accept-encrypted-unpadded", "5.10", "Padding is optional for the reader: no NUL bytes is fine.",
+           mb + pair(mid, d, sign(d, "alice"), to="dave"), {mid + ".md": ok(body)}, recv=dave_receiver())
+
+    # The receiver's floor: min_format 3 refuses the clear.
+    m2, d2 = message(to="dave")
+    m3, d3 = message3()
+    vector("min-format-3-refuses-clear", "5.2",
+           "A receiver with min_format 3 refuses format 2 (in the clear) and accepts format 3.",
+           mb + pair(m2, d2, sign(d2, "alice"), to="dave") + pair(m3, d3, sign(d3, "alice"), to="dave"),
+           {m2 + ".md": rej("below-min-format"), m3 + ".md": ok(body)}, recv=dave_receiver(min_format=3))
+
+
 def main():
     ensure_keys()
     build()
+    build3()
     OUT.mkdir(exist_ok=True)
     for old in OUT.glob("*.json"):
         old.unlink()

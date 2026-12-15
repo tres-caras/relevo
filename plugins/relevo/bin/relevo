@@ -4,7 +4,8 @@
 All checks run on the receiving side, in this file, against a trust root the receiver
 pinned. See docs/design.md: that file is the specification.
 
-Python 3.9+, standard library only. git and ssh-keygen must be on PATH.
+Python 3.9+, standard library only. git and ssh-keygen must be on PATH; `age` too, to send
+or read encrypted messages (format 3, docs/encryption.md).
 """
 import argparse
 import contextlib
@@ -57,12 +58,21 @@ BODY_CAP = 7000                # characters per message, so one block always fit
 ALLOWED_PATH = ".relevo/allowed_signers"
 REVOKED_PATH = ".relevo/revoked_keys"
 MAILBOX_PATH = ".relevo/mailbox"
-RELEVO_VERSION = "0.6.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
+RELEVO_VERSION = "0.7.0"       # part of what a `newer` decision depends on (format-v2.md, section 4)
 
 # Format v2, read side (docs/format-v2.md). Sending stays v1 in this version.
 MSG_NS = "relevo-msg"          # the ssh-keygen namespace of a v2 signature, fixed forever
 MAX_SIG_BYTES = 8192
 MAX_RECIPIENTS = 20            # people per send; 1:n is n signed messages in one commit
+# Format 3: the body encrypted with age to the recipient's SSH keys (docs/encryption.md).
+FORMATS = (1, 2, 3)            # the formats this client reads and writes
+AGE_BEGIN = "-----BEGIN AGE ENCRYPTED FILE-----"
+AGE_END = "-----END AGE ENCRYPTED FILE-----"
+AGE_KEY_TYPES = ("ssh-ed25519", "ssh-rsa")   # the SSH keys age can encrypt to and decrypt with
+PAD = 512                      # the sealed text is padded with NUL bytes to a multiple of this
+DECRYPT_SECONDS = 5.0          # one decryption, without a passphrase to type
+DECRYPT_TTY_SECONDS = 120.0    # ...and with one, typed by the person at a terminal
+DECRYPT_TTY = False            # inbox/show at a terminal: age may ask for the key's passphrase
 # Replies go back to the session that asked (docs/sessions.md).
 SESSION_RE = re.compile(r"[A-Za-z0-9_.:-]{1,100}", re.ASCII)
 HOLD_MAX = 1800                # a reply waits at most this long for the session that asked...
@@ -398,13 +408,14 @@ class Cfg:
             assert PRINCIPAL_RE.fullmatch(self.data["me"])
             assert BRANCH_RE.fullmatch(self.data["branch"]) and ".." not in self.data["branch"]
             d = self.data
-            assert type(d.get("min_format", 1)) is int and d.get("min_format", 1) in (1, 2)
+            assert type(d.get("min_format", 1)) is int and d.get("min_format", 1) in FORMATS
             assert d.get("delivery", "full") in ("full", "notice")
             assert d.get("trigger", "prompt") in TRIGGERS
             ps = d.get("poll_seconds", 60)
             assert type(ps) is int and 0 <= ps <= 86400
             assert "mailbox_id" not in d or isinstance(d["mailbox_id"], str)
-            assert type(d.get("sender_format", 1)) is int and d.get("sender_format", 1) in (1, 2)
+            assert type(d.get("sender_format", 1)) is int and d.get("sender_format", 1) in FORMATS
+            assert "decrypt_key" not in d or isinstance(d["decrypt_key"], str)
         except Exception:
             raise Fail("%s is unreadable or invalid; run `relevo init` again" % self.path)
         return self
@@ -812,6 +823,246 @@ def check_v2_signature(ctx, data, sig, frm):
             pass
 
 
+# ------------------------------------------------------- format 3 (encrypted, docs/encryption.md)
+
+def private_key_kind(data):
+    """(keytype, has a passphrase) of an SSH private key file, read without asking for
+    anything; None when it is not one age can read. OpenSSH's own format, and the old PEM
+    form of RSA keys."""
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if text.startswith("-----BEGIN RSA PRIVATE KEY-----"):
+        return "ssh-rsa", "ENCRYPTED" in text.split("\n\n", 1)[0]
+    m = re.match(r"-----BEGIN OPENSSH PRIVATE KEY-----\s+([A-Za-z0-9+/=\s]+?)-----END OPENSSH PRIVATE KEY-----",
+                 text)
+    if not m:
+        return None
+    try:
+        raw = base64.b64decode("".join(m.group(1).split()), validate=True)
+        magic = b"openssh-key-v1\0"
+        if not raw.startswith(magic):
+            return None
+        at = len(magic)
+
+        def field():
+            nonlocal at
+            n = int.from_bytes(raw[at:at + 4], "big")
+            v = raw[at + 4:at + 4 + n]
+            if len(v) != n:
+                raise ValueError
+            at += 4 + n
+            return v
+        cipher = field()
+        field()   # kdf name
+        field()   # kdf options
+        at += 4   # number of keys
+        blob = field()
+        n = int.from_bytes(blob[:4], "big")
+        return blob[4:4 + n].decode("ascii"), cipher != b"none"
+    except (ValueError, UnicodeDecodeError, base64.binascii.Error):
+        return None
+
+
+def decrypt_identity(cfg):
+    """The key this receiver decrypts format 3 with, and why it can't, if it can't: {"path",
+    "problem", "setup"}. `setup` changes whenever something that decides it changes (the
+    setting, the file, `age` on PATH, a terminal to type a passphrase), so a message that
+    waited for it is opened again then, and only then."""
+    path = cfg.get("decrypt_key")
+    if not path:
+        key = cfg["signing_key"]
+        path = None if key.startswith("key::") else (key[:-4] if key.endswith(".pub") else key)
+    problem, stat, encrypted = None, None, False
+    if path:
+        path = os.path.expanduser(path)
+    exe = shutil.which("age")
+    if not path:
+        problem = ("your signing key is given as key:: (it lives in the ssh-agent), and age can't use the "
+                   "agent. Point Relevo at its private key file with `relevo set decrypt_key <path>` in a terminal")
+    else:
+        try:
+            st = os.stat(path)
+            stat = (st.st_mtime_ns, st.st_size, st.st_ino)
+            with open(path, "rb") as fh:
+                kind = private_key_kind(fh.read(65536))
+        except OSError:
+            kind = None
+            problem = "Relevo can't read your private key file %s, so it can't decrypt" % path
+        if problem is None and kind is None:
+            problem = ("%s is not an SSH private key that age can read. Point Relevo at the private key file "
+                       "of the key listed for you with `relevo set decrypt_key <path>` in a terminal" % path)
+        elif problem is None and kind[0] not in AGE_KEY_TYPES:
+            problem = ("your key is %s, and age decrypts only with ssh-ed25519 or ssh-rsa keys. Encrypted messages "
+                       "need a key of one of those types listed for you (docs/encryption.md)" % kind[0])
+        elif problem is None and kind[1]:
+            encrypted = True
+            if not DECRYPT_TTY:
+                problem = ("your key has a passphrase and nobody is at a terminal to type it: read these with "
+                           "`relevo inbox` in a terminal, which asks for it (docs/encryption.md)")
+    if problem is None and not exe:
+        problem = "`age` is not installed (https://age-encryption.org), so encrypted messages can't be read here"
+    setup = decision_digest(path, stat, exe, problem, encrypted and DECRYPT_TTY)
+    return {"path": path, "problem": problem, "setup": setup, "encrypted": encrypted}
+
+
+def run_age(args, data, interactive=False):
+    """`age` from PATH with fixed arguments, bounded in time like git and ssh-keygen. With
+    `interactive`, it stays on this terminal, so it can ask for a passphrase. Returns
+    (returncode, stdout bytes, first line of stderr)."""
+    exe = shutil.which("age")
+    if not exe:
+        raise GitError("age is not on PATH")
+    if interactive:
+        timeout = DECRYPT_TTY_SECONDS
+    else:
+        timeout = DECRYPT_SECONDS
+        if GIT_DEADLINE is not None:
+            timeout = min(timeout, max(0.1, GIT_DEADLINE - time.monotonic()))
+    try:
+        p = subprocess.Popen([exe] + list(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=not interactive)
+    except OSError:
+        raise GitError("cannot run age")
+    try:
+        out, err = p.communicate(data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL) if not interactive else p.kill()
+        except OSError:
+            pass
+        p.communicate()
+        raise GitError("age timed out")
+    first = err.decode("utf-8", "replace").strip().split("\n")[0] if err.strip() else ""
+    errors = [l for l in err.decode("utf-8", "replace").split("\n") if l.startswith("age: error:")]
+    return p.returncode, out, errors[0] if errors else first
+
+
+_ARMOR_LINE = re.compile(r"[A-Za-z0-9+/=]{1,64}", re.ASCII)
+
+
+def parse_v3_rest(head, lines):
+    """After the envelope, format 3 has exactly `created`, `---`, then an age file in ASCII
+    armor and a final newline. Level, `re` and the body are inside it."""
+    m = re.fullmatch(r"created: (%s)" % TIME_RE.pattern, lines[6], re.ASCII)
+    if not m or len(lines) < 8 or lines[7] != "---":
+        raise Reject("header must continue with exactly created, ---")
+    try:
+        head["created_ts"] = parse_iso(m.group(1))
+    except ValueError:
+        raise Reject("bad created")
+    head["created"] = m.group(1)
+    armor = lines[8:]
+    if len(armor) < 4 or armor[0] != AGE_BEGIN or armor[-2:] != [AGE_END, ""] or \
+            not all(_ARMOR_LINE.fullmatch(l) for l in armor[1:-2]):
+        raise Reject("the body is not one age file in ASCII armor")
+    head["sealed"] = "\n".join(armor).encode("ascii")
+    return head
+
+
+def seal_text(pin, frm, to, mid, level, body, re_id=None):
+    """What is encrypted: the binding (mailbox, from, to, id), the level, `re`, the body,
+    then NUL bytes up to a multiple of PAD."""
+    text = "relevo: 3\nmailbox: %s\nfrom: %s\nto: %s\nid: %s\nlevel: %s\n%s---\n%s" % (
+        pin, frm, to, mid, level, "re: %s\n" % re_id if re_id else "", body)
+    data = text.encode("utf-8")
+    return data + b"\0" * (-len(data) % PAD)
+
+
+def parse_sealed(plain, head):
+    """The decrypted text, checked against the signed envelope it came in: a ciphertext
+    copied into someone else's message, or to another reader, place or mailbox, does not
+    match. Returns head with level, re and body."""
+    frm = head["from"]
+    cut = plain.find(b"\0")
+    if cut >= 0:
+        if plain[cut:].strip(b"\0"):
+            raise Reject("the encrypted text is malformed", frm)
+        plain = plain[:cut]
+    try:
+        lines = plain.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        raise Reject("the encrypted text is malformed", frm)
+    want = ["relevo: 3"] + ["%s: %s" % (k, head[k]) for k in ("mailbox", "from", "to", "id")]
+    if len(lines) < 7 or not all(re.fullmatch(r"[a-z]+: [!-~]+", l, re.ASCII) for l in lines[:5]):
+        raise Reject("the encrypted text is malformed", frm)
+    if lines[:5] != want:
+        raise Reject("the encrypted text was written for another message", frm)
+    m = re.fullmatch(r"level: (.*)", lines[5])
+    if not m:
+        raise Reject("the encrypted text is malformed", frm)
+    if m.group(1) not in LEVELS:
+        raise Reject("level is not allowed (only notify, suggest)", frm)
+    head["level"] = m.group(1)
+    at = 6
+    m = re.fullmatch(r"re: (%s)" % ID_RE.pattern, lines[at], re.ASCII)
+    if m:
+        head["re"] = m.group(1)
+        at += 1
+    if at >= len(lines) or lines[at] != "---":
+        raise Reject("the encrypted text is malformed", frm)
+    head["body"] = "\n".join(lines[at + 1:])
+    return head
+
+
+def open_sealed(ctx, head):
+    """Decrypt a verified format 3 message with the receiver's key. Returns the message, or
+    None when it can't be opened here (no usable key, no age): it waits, never shown."""
+    ident = ctx.decrypt
+    if ident["problem"]:
+        return None
+    interactive = DECRYPT_TTY and ident["encrypted"]
+    rc, plain, err = run_age(["-d", "-i", ident["path"]], head.pop("sealed"), interactive)
+    if rc != 0:
+        if err == "age: error: no identity matched any of the recipients":
+            raise Reject("not encrypted to your key", head["from"])
+        if interactive:   # the passphrase was not given, or was wrong: nothing is decided
+            return None
+        raise Reject("the encrypted text could not be decrypted", head["from"])
+    if len(plain) > MAX_FILE_BYTES:
+        raise Reject("the encrypted text is malformed", head["from"])
+    return parse_sealed(plain, head)
+
+
+def recipient_keys(cfg, tip, to):
+    """The keys a format 3 message to `to` is encrypted to: the sender's own view of whom
+    `to` is. A key counts only if the sender pinned it under `to`, the mailbox lists it under
+    `to` now, it is revoked nowhere the sender knows of, and age can encrypt to it. A key
+    only in the mailbox's list is never used: any writer could add one."""
+    pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
+    current, _, _ = parse_signers(read_blob(cfg.mailbox, tip, ALLOWED_PATH) or "")
+    revoked = set()
+    if cfg.revoked.is_file():
+        revoked.update(parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace"))[0])
+    text = read_blob(cfg.mailbox, tip, REVOKED_PATH)
+    if text is not None:
+        revoked.update(parse_revoked(text)[0])
+    cur = set(current)
+    trusted = [(t, b) for p, t, b in pinned if p == to and (p, t, b) in cur and (t, b) not in revoked]
+    usable = [k for k in trusted if k[0] in AGE_KEY_TYPES]
+    if not usable:
+        if trusted:
+            raise Fail("%s's keys that you trust are %s; age can encrypt only to ssh-ed25519 or ssh-rsa keys, so "
+                       "%s can't receive encrypted messages yet (docs/encryption.md). Nothing was sent."
+                       % (to, ", ".join(sorted(set(t for t, _ in trusted))), to))
+        raise Fail("you have no trusted key for %s to encrypt to: it must be in your pinned signers (`relevo "
+                   "trust`) and in the mailbox's .relevo/allowed_signers, and not revoked. Nothing was sent." % to)
+    return usable
+
+
+def seal(cfg, keys, plain):
+    """age -a to `keys` (SSH public keys), from the age on PATH."""
+    with tempfile.TemporaryDirectory() as td:
+        rf = os.path.join(td, "recipients")
+        with open(rf, "w") as fh:
+            fh.write("".join("%s %s\n" % k for k in keys))
+        rc, out, err = run_age(["-e", "-a", "-R", rf], plain)
+    if rc != 0 or not out.startswith(AGE_BEGIN.encode()):
+        raise Fail("could not encrypt the message with age (%s). Nothing was sent." % (err or "age failed"))
+    return out.decode("ascii")
+
+
 def verify_v2(ctx, cand):
     """Verify one msg/<me>/<id>.md and its .sig (format-v2.md, section 3). Returns the
     accepted message dict, a dict with "newer", or raises Reject."""
@@ -840,6 +1091,8 @@ def verify_v2(ctx, cand):
     # 2. the envelope, strictly; `from` matches the principal regex before any use
     version, head, lines = parse_envelope(data)
     frm = head["from"]
+    if version < ctx.min_format:   # the receiver's floor: older formats are refused outright
+        raise Reject("format %d is refused here (min_format %d)" % (version, ctx.min_format))
     # 3, 4. the signature, against the effective signers for that principal and the revocations
     fp = check_v2_signature(ctx, data, sig, frm)
     # 5. bound to this receiver, this mailbox and this exact path
@@ -850,12 +1103,12 @@ def verify_v2(ctx, cand):
     if head["id"] != stem:
         raise Reject("id does not match the file name", frm)
     signer = "%s %s" % (frm, fp)
-    if version > 2:
+    if version > 3:
         # A newer format with a good envelope: never shown, never rejected for good.
         return {"newer": version, "id": head["id"], "from": frm, "signer": signer,
                 "expires": head["expires"], "expires_ts": head["expires_ts"],
                 "expired": head["expires_ts"] <= ctx.now}
-    h = parse_v2_rest(head, lines)
+    h = parse_v3_rest(head, lines) if version == 3 else parse_v2_rest(head, lines)
     # 6. dates, as in v1
     if h["created_ts"] > ctx.now + CLOCK_SKEW:
         raise Reject("created in the future", frm)
@@ -863,7 +1116,16 @@ def verify_v2(ctx, cand):
         raise Reject("expires must be after created and within 30 days", frm)
     h["signer"] = signer
     h["expired"] = h["expires_ts"] <= ctx.now
-    h["format"] = 2
+    h["format"] = version
+    if version == 3 and not h["expired"]:   # an expired message is never decrypted
+        # 9, 10. Decrypt only now, once the signature, the binding and the dates passed;
+        # then the sealed binding must match the signed envelope.
+        if open_sealed(ctx, h) is None:
+            h.pop("sealed", None)
+            return {"locked": ctx.decrypt["problem"] or "the passphrase was not given", "id": h["id"],
+                    "from": frm, "signer": signer, "expires": h["expires"], "expires_ts": h["expires_ts"],
+                    "expired": False}
+    h.pop("sealed", None)
     return h
 
 
@@ -920,6 +1182,7 @@ class Result:
         self.unchecked_keys = []
         self.present = set()  # every key in inbox/<me>/ and msg/<me>/ at this tip
         self.newer = []       # msg/ keys that need a newer Relevo (never shown)
+        self.locked = []      # (key, why): encrypted, verified, but not decryptable here (never shown)
         self.nopin = 0        # msg/ files not checked: no mailbox id is pinned here
 
 
@@ -1025,6 +1288,8 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     ctx.revoked_fps = revoked_fps
     ctx.eff_fp = dict((fingerprint(b), p) for p, t, b in eff)
     ctx.pin = cfg.mailbox_pin
+    ctx.min_format = cfg.min_format
+    ctx.decrypt = decrypt_identity(cfg)
     # v2: the same validated entries, written with the namespace of a message signature. The
     # mailbox's own namespaces option is never copied.
     msg_text = "".join(msg_signer_line(*e) + "\n" for e in eff)
@@ -1096,7 +1361,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         if key in skip_keys or (keys is not None and key not in keys):
             continue
         files = decision_digest(stem, g["md"], g["sig"], ctx.pin)
-        inputs = decision_digest(files, trust, RELEVO_VERSION)
+        inputs = decision_digest(files, trust, RELEVO_VERSION, ctx.min_format, ctx.decrypt["setup"])
         rec = state["seen"].get(key)
         recheck = False
         if only is None and rec and rec["status"] == "accepted" and rec.get("read"):
@@ -1116,9 +1381,11 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
             elif st_ == "accepted":
                 if skip_announced and rec.get("announced") and rec.get("files") == files:
                     continue
-            elif rec.get("inputs") == inputs and not (st_ == "newer" and rec.get("expires_ts", 0) <= now):
+            elif rec.get("inputs") == inputs and not (st_ in ("newer", "locked") and rec.get("expires_ts", 0) <= now):
                 if st_ == "newer":
                     res.newer.append(key)
+                elif st_ == "locked":
+                    res.locked.append((key, rec.get("reason", "")))
                 continue
         elif rec is None and only is None:
             if len([c for c in v2 if not c["recheck"]]) >= V2_NEW_PER_CHECK:
@@ -1181,7 +1448,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
                 if c["otype"] != "blob":
                     raise Reject("not a regular file (%s)" % c["otype"])
                 if cfg.min_format >= 2:
-                    raise Reject("format 1 is refused here (min_format 2)")
+                    raise Reject("format 1 is refused here (min_format %d)" % cfg.min_format)
                 msg = verify_bounded(ctx, c["name"][len(prefix):], c["mode"], c["blob"], seconds)
                 if state["seen"].get("m2:" + msg["id"], {}).get("read"):
                     raise Reject("id already delivered", msg["from"])
@@ -1225,6 +1492,12 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
                    expires_ts=msg["expires_ts"], **extra)
             res.newer.append(key)
             continue
+        if "locked" in msg:
+            # Verified but encrypted with no way to open it here: it waits, unread and unshown,
+            # until what decides that changes (format-3 inputs) or it expires.
+            record(state, key, "locked", msg["signer"], msg["locked"], now, expires_ts=msg["expires_ts"], **extra)
+            res.locked.append((key, msg["locked"]))
+            continue
         if msg["id"] in accepted_ids:
             # The same id in inbox/ and msg/: one is shown; the other waits and, once that
             # one is read, is rejected as already delivered.
@@ -1240,7 +1513,7 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
     # The cap counts only those decisions, never read ids, so a long history can't make
     # fresh decisions evaporate and the same files be checked on every run.
     old = sorted((r.get("at", ""), k) for k, r in state["seen"].items()
-                 if k.startswith("m2:") and r["status"] in ("rejected", "expired", "newer", "held"))
+                 if k.startswith("m2:") and r["status"] in ("rejected", "expired", "newer", "held", "locked"))
     for _, k in old[:max(0, len(old) - SEEN_CAP)]:
         del state["seen"][k]
     return res
@@ -1445,6 +1718,8 @@ def frame(messages, more_note=None, notice=False):
             m["from"], m["to"], m["level"], m["id"], m["created"], m["expires"], m["signer"])
         if m.get("re"):
             attrs += ' re="%s"' % m["re"]
+        if m.get("format") == 3:
+            attrs += ' encrypted="yes"'
         if notice:
             lines.append("<%s %s>(text not shown; your user can read it with /relevo:inbox)</%s>" % (tag, attrs, tag))
         else:
@@ -1995,6 +2270,11 @@ def v2_notes(state, res, always=False):
     if n and (always or n != state.get("newer_count", 0)):
         out.append("%d message(s) need a newer Relevo: update the plugin" % n)
     state["newer_count"] = n
+    locked = len(res.locked)
+    if locked and (always or locked != state.get("locked_count", 0)):
+        out.append("%d encrypted message%s wait%s unread: %s" % (
+            locked, "" if locked == 1 else "s", "s" if locked == 1 else "", res.locked[0][1]))
+    state["locked_count"] = locked
     if res.nopin and (always or res.nopin != state.get("nopin_count", 0)):
         out.append("%d format 2 message%s not checked: no mailbox id is pinned here (run `relevo trust` "
                    "in a terminal)" % (res.nopin, "" if res.nopin == 1 else "s"))
@@ -2052,9 +2332,10 @@ def history_note(cfg, state, tip):
 
 def cmd_inbox(args):
     """Always exits 0: it runs from a skill, where a failing command would abort the skill."""
-    global GIT_DEADLINE
+    global GIT_DEADLINE, DECRYPT_TTY
     start = time.monotonic()
     GIT_DEADLINE = start + INBOX_HARD
+    DECRYPT_TTY = not args.json and interactive_tty()
     printed = False
     try:
         cfg = Cfg().load()
@@ -2098,6 +2379,8 @@ def cmd_inbox(args):
                     d = dict((k, m[k]) for k in fields)
                     if m.get("re"):
                         d["re"] = m["re"]
+                    if m.get("format") == 3:
+                        d["encrypted"] = True
                     if origin_line(m):
                         d["answers"] = origin_line(m)
                     d["body"] = clean(m["body"])[:BODY_CAP]
@@ -2352,7 +2635,7 @@ def own_key_problem(cfg, tip, mine):
                    "they accept it with `relevo trust`" % me)
 
 
-def sending_format(cfg, tip):
+def sending_format(cfg, tip, encrypt=False):
     """The format to send in at `tip` (format-v2.md, section 5), as (format, what the mailbox
     says or None). The mailbox's `format` and this client's floor decide; the higher wins.
     Fails closed: a malformed `.relevo/mailbox` or a format this client can't write stops
@@ -2367,15 +2650,15 @@ def sending_format(cfg, tip):
             raise Fail("the mailbox's %s is malformed; not sending. Your team fixes it through a reviewed "
                        "pull request (or update Relevo)." % MAILBOX_PATH)
         repo_id, said = parsed
-        if said not in (1, 2):
+        if said not in FORMATS:
             raise Fail("the mailbox asks for message format %d, which this Relevo can't write: update "
                        "Relevo" % said)
-    fmt = max(cfg.sender_format, said or 1)
-    if fmt == 2:
+    fmt = max(cfg.sender_format, said or 1, 3 if encrypt else 1)
+    if fmt >= 2:
         pin = cfg.mailbox_pin
         if not pin:
-            raise Fail("this mailbox uses format 2 and you have no valid mailbox id pinned. Run `relevo trust` "
-                       "in a terminal (it asks for the id your team gave you), then send again.")
+            raise Fail("sending format %d needs the mailbox id, and you have no valid mailbox id pinned. Run `relevo trust` "
+                       "in a terminal (it asks for the id your team gave you), then send again." % fmt)
         if repo_id is not None and repo_id != pin:
             raise Fail("the mailbox now says id %s, but you pinned %s; not sending. If your team really "
                        "changed it, run `relevo reset-mailbox-id` in a terminal." % (repo_id, pin))
@@ -2405,17 +2688,18 @@ def update_config(cfg, **changes):
     cfg.load()
 
 
-def decide_format(cfg, tip):
+def decide_format(cfg, tip, encrypt=False):
     """One step under the config lock: read the floor and the pin as they are now, decide the
     format against `tip`, and raise the floor to it. A send that decides after another one
     raised the floor sees the raised floor. Returns (format, what the mailbox says, the pin
     the decision was checked against): the message is built with that same pin."""
     with config_lock(cfg):
         cfg.load()
-        fmt, said = sending_format(cfg, tip)
-        if fmt > cfg.sender_format:
+        fmt, said = sending_format(cfg, tip, encrypt)
+        floor = max(cfg.sender_format, said or 1)   # `--encrypt` alone never raises it
+        if floor > cfg.sender_format:
             data = dict(cfg.data)
-            data["sender_format"] = fmt
+            data["sender_format"] = floor
             atomic_write(cfg.path, json.dumps(data, indent=2) + "\n")
             cfg.data = data
         return fmt, said, cfg.mailbox_pin
@@ -2447,9 +2731,25 @@ def sign_v2(cfg, data):
     return sig
 
 
-def message_file(fmt, cfg, to, mid, created, expires, level, body, pin=None, re_id=None):
-    """The bytes of one message file, and its path, in format 1 (`inbox/`) or 2 (`msg/`,
-    bound to `pin`, the mailbox id the format decision was checked against)."""
+def message_file(fmt, cfg, to, mid, created, expires, level, body, pin=None, re_id=None, keys=None):
+    """The bytes of one message file, and its path, in format 1 (`inbox/`), 2 (`msg/`,
+    bound to `pin`, the mailbox id the format decision was checked against) or 3 (format 2's
+    envelope, with level, `re` and the body encrypted to `keys`; without keys, the text that
+    would be encrypted, for a dry run)."""
+    if fmt == 3:
+        sealed = seal_text(pin, cfg["me"], to, mid, level, body, re_id)
+        head = "relevo: 3\nmailbox: %s\nfrom: %s\nto: %s\nid: %s\nexpires: %s\ncreated: %s\n---\n" % (
+            pin, cfg["me"], to, mid, iso(expires), iso(created))
+        path = "msg/%s/%s.md" % (to, mid)
+        if keys is None:
+            text = head + "[encrypted with age to %s's keys:]\n%s" % (to, sealed.rstrip(b"\0").decode("utf-8"))
+            return path, text, None
+        text = head + seal(cfg, keys, sealed)
+        data = text.encode("utf-8")
+        if len(data) > MAX_FILE_BYTES:
+            raise Fail("the message is too long once encrypted (%d bytes; the limit is %d). Shorten it, or "
+                       "split it." % (len(data), MAX_FILE_BYTES))
+        return path, text, data
     if fmt == 2:
         text = "relevo: 2\nmailbox: %s\nfrom: %s\nto: %s\nid: %s\nexpires: %s\ncreated: %s\nlevel: %s\n%s---\n%s" % (
             pin, cfg["me"], to, mid, iso(expires), iso(created), level, "re: %s\n" % re_id if re_id else "", body)
@@ -2464,7 +2764,7 @@ def message_file(fmt, cfg, to, mid, created, expires, level, body, pin=None, re_
     return path, text, data
 
 
-def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None):
+def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None, encrypt=False):
     if re_id is not None and not ID_RE.fullmatch(re_id):
         raise Fail("--re must be the id of the message you are answering, like 20261209T161523Z-0ef6662afa9bf756")
     if level == "act":
@@ -2516,7 +2816,10 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
     if dry_run:
         # No fetch and nothing recorded: the format is the one the last fetched tip asks for.
         try:
-            fmt, _ = sending_format(cfg, local_tip(cfg))
+            fmt, _ = sending_format(cfg, local_tip(cfg), encrypt)
+            if fmt == 3:
+                for r in recipients:
+                    recipient_keys(cfg, local_tip(cfg), r)
         except Fail as e:
             raise Fail("%s (dry run, against the last fetched mailbox)" % shown(e))
         if fmt == 1 and len(recipients) > 1:
@@ -2528,7 +2831,7 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
             eprint("warning: %s (dry run, against the last fetched mailbox)." % problem[1])
         for r in recipients:
             _, text, _ = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, cfg.mailbox_pin,
-                                      re_id if fmt == 2 else None)
+                                      re_id if fmt >= 2 else None)
             print("Would send to %s (level %s, format %d), id %s:\n%s" % (r, level, fmt, ids[r], text))
         return 0
     pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
@@ -2550,14 +2853,16 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
         if problem and "warned_key" not in built:   # once per send, even if a retry sees another list
             eprint("warning: %s." % problem[1])
             built["warned_key"] = True
-        fmt, said, pin = decide_format(cfg, tip)
-        if said is not None and said < fmt:
+        fmt, said, pin = decide_format(cfg, tip, encrypt)
+        if said is not None and said < fmt and not (encrypt and said >= cfg.sender_format):
             eprint("warning: the mailbox says format %d, but you already sent format %d; it never goes back"
                    % (said, fmt))
         if fmt == 1 and len(recipients) > 1:
             # A format 1 receiver accepts only a commit that adds exactly one file.
             raise Fail("sending to several people at once needs format 2; send to each one separately")
-        key = (fmt, pin if fmt == 2 else None)   # a retry after a new pin builds and signs again
+        keys = dict((r, recipient_keys(cfg, tip, r)) for r in recipients) if fmt == 3 else {}
+        # a retry after a new pin, or with other keys to encrypt to, builds and signs again
+        key = (fmt, pin if fmt >= 2 else None, json.dumps(keys, sort_keys=True))
         if fmt == 1 and re_id and "warned_re" not in built:
             eprint("note: format 1 can't say which message this answers; sent without it")
             built["warned_re"] = True
@@ -2565,9 +2870,9 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
             files = {}
             for r in recipients:
                 path, _, data = message_file(fmt, cfg, r, ids[r], created, created + secs, level, body, pin,
-                                             re_id if fmt == 2 else None)
+                                             re_id if fmt >= 2 else None, keys.get(r))
                 files[path] = data
-                if fmt == 2:
+                if fmt >= 2:
                     files[path[:-3] + ".sig"] = sign_v2(cfg, data)
             built[key] = files
         built["last"] = fmt
@@ -2598,7 +2903,9 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
     if tries > 1:
         eprint("note: the first push raced with another one; sent on attempt %d" % tries)
     for r in recipients:
-        if built["last"] == 2:
+        if built["last"] == 3:
+            print("sent %s to %s (level %s, format 3, encrypted), commit %s" % (ids[r], r, level, commit))
+        elif built["last"] == 2:
             print("sent %s to %s (level %s, format 2), commit %s" % (ids[r], r, level, commit))
         else:
             print("sent %s to %s (level %s), commit %s" % (ids[r], r, level, commit))
@@ -2607,7 +2914,8 @@ def send_message(cfg, to, level, body_bytes, ttl="7d", dry_run=False, re_id=None
 
 def cmd_send(args):
     cfg = Cfg().load()
-    return send_message(cfg, args.to, args.level, sys.stdin.buffer.read(), args.ttl, args.dry_run, args.re)
+    return send_message(cfg, args.to, args.level, sys.stdin.buffer.read(), args.ttl, args.dry_run, args.re,
+                        args.encrypt)
 
 
 # ---------------------------------------------------------------- human-only commands
@@ -2846,11 +3154,22 @@ def cmd_set(args):
             raise Fail("trigger must be prompt or doorbell")
         value = args.value
     elif args.key == "min_format":
-        if args.value not in ("1", "2"):
-            raise Fail("min_format must be 1 or 2")
+        if args.value not in ("1", "2", "3"):
+            raise Fail("min_format must be 1, 2 or 3 (3: only encrypted messages)")
         value = int(args.value)
         if value < cfg.min_format:
             raise Fail("min_format only goes up (it is %d)" % cfg.min_format)
+    elif args.key == "decrypt_key":
+        value = os.path.abspath(os.path.expanduser(args.value))
+        if value.endswith(".pub"):
+            raise Fail("decrypt_key is the private key file, not the .pub")
+        try:
+            with open(value, "rb") as fh:
+                kind = private_key_kind(fh.read(65536))
+        except OSError:
+            raise Fail("cannot read %s" % value)
+        if kind is None or kind[0] not in AGE_KEY_TYPES:
+            raise Fail("%s is not an ssh-ed25519 or ssh-rsa private key, the kinds age decrypts with" % value)
     else:
         if not re.fullmatch(r"\d{1,4}", args.value) or not 15 <= int(args.value) <= 3600:
             raise Fail("poll_seconds must be a number from 15 to 3600")
@@ -2860,9 +3179,20 @@ def cmd_set(args):
     return 0
 
 
+def interactive_tty():
+    """A person at a terminal, who can type a passphrase for age (never in a hook, an agent's
+    shell or the MCP server)."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 def cmd_show(args):
     """Re-verify one message against the current state and print it framed like inbox.
     Fail closed: if the fetch fails, nothing is printed. Exits 0 (it may run from a skill)."""
+    global DECRYPT_TTY
+    DECRYPT_TTY = interactive_tty()
     try:
         cfg = Cfg().load()
         lock = lock_after_reservation(cfg)
@@ -2882,6 +3212,9 @@ def cmd_show(args):
             if rec["status"] in ("rejected", "expired", "newer"):
                 print("That message was %s and is never shown." % rec["status"])
                 return 0
+            if rec["status"] == "locked" and not interactive_tty():
+                print("That message is encrypted and can't be opened here: %s." % rec.get("reason", ""))
+                return 0
             try:
                 tip = fetch_tip(cfg, timeout=30)
             except Fail as e:
@@ -2899,6 +3232,8 @@ def cmd_show(args):
                 print(frame(res.accepted))
             elif res.held:
                 print("Held: " + HELD_REASON)
+            elif res.locked:
+                print("That message is encrypted and can't be opened here: %s." % res.locked[0][1])
             elif res.expired:
                 print("That message has expired and is not shown.")
             elif res.rejected:
@@ -2936,7 +3271,10 @@ def cmd_status(args):
     print("delivery:   %s, poll every %ss" % (cfg.get("delivery", "full"), cfg.get("poll_seconds", 60)))
     print("trigger:    %s%s" % (cfg.trigger, " (ring pending)" if cfg.trigger == "doorbell" and ring_pending(cfg, st)
                                  else ""))
-    print("formats:    reads 1 and 2; accepts from %d (min_format)" % cfg.min_format)
+    print("formats:    reads 1, 2 and 3 (encrypted); accepts from %d (min_format)" % cfg.min_format)
+    ident = decrypt_identity(cfg)
+    print("decrypting: %s" % ("with %s" % ident["path"] if not ident["problem"] else "NOT POSSIBLE HERE: %s"
+                              % ident["problem"]))
     pin = cfg.mailbox_pin
     print("mailbox id: %s" % (pin or ("MALFORMED PIN: no format 2 message is delivered" if cfg.get("mailbox_id")
                                      else "not pinned (format 2 messages are not checked)")))
@@ -3105,6 +3443,8 @@ def build_parser():
     s.add_argument("--ttl", default="7d")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--re", help="the id of the message this answers (format 2)")
+    s.add_argument("--encrypt", action="store_true",
+                   help="encrypt the text to the recipient's keys (format 3), even if the mailbox does not ask for it")
     s.set_defaults(func=cmd_send)
     s = sub.add_parser("inbox", help="show new verified messages")
     s.add_argument("--json", action="store_true")
@@ -3118,8 +3458,8 @@ def build_parser():
     s = sub.add_parser("show", help="read one accepted message again")
     s.add_argument("id")
     s.set_defaults(func=cmd_show)
-    s = sub.add_parser("set", help="change delivery, poll_seconds, trigger or min_format (human, TTY)")
-    s.add_argument("key", choices=["delivery", "poll_seconds", "trigger", "min_format"])
+    s = sub.add_parser("set", help="change delivery, poll_seconds, trigger, min_format or decrypt_key (human, TTY)")
+    s.add_argument("key", choices=["delivery", "poll_seconds", "trigger", "min_format", "decrypt_key"])
     s.add_argument("value")
     s.set_defaults(func=cmd_set)
     sub.add_parser("status").set_defaults(func=cmd_status)

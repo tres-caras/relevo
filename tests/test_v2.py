@@ -56,7 +56,7 @@ class TestV2Basics(World2):
     def test_v2_03_a_newer_record_is_dropped_once_it_expires(self):
         from datetime import datetime, timedelta, timezone
         now = datetime.now(timezone.utc)
-        mid = self.put2("alice", "bob", "alice", version=3, body="futuro\n",
+        mid = self.put2("alice", "bob", "alice", version=4, body="futuro\n",
                         created=now - timedelta(minutes=1), expires=now + timedelta(seconds=3))
         self.assertIn("newer Relevo", self.hook("bob")["systemMessage"])
         time.sleep(4)
@@ -382,7 +382,7 @@ class TestDoorbell(World2):
     # ---- settings and commands ----------------------------------------------------------
     def test_v2_31_set_trigger_and_min_format(self):
         cfgfile = self.tmp / "bob" / "config.json"
-        for bad in (["trigger", "poll"], ["trigger", "wake"], ["trigger", "loud"], ["min_format", "3"],
+        for bad in (["trigger", "poll"], ["trigger", "wake"], ["trigger", "loud"], ["min_format", "4"],
                     ["wake", "on"]):
             rc, out = self.run_tty("bob", ["set"] + bad, "")
             self.assertNotEqual(rc, 0, out)
