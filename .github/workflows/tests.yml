@@ -41,8 +41,13 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce   # v7.2.0
         with:
           node-version: "24"
+      - name: age (format 3, encrypted messages)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then brew install age; else sudo apt-get update -q && sudo apt-get install -y -q age; fi
       - name: Versions
         run: |
+          age --version
           python --version
           node --version
           git --version
