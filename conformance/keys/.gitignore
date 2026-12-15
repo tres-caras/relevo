@@ -2,3 +2,5 @@
 *
 !*.pub
 !.gitignore
+# dave decrypts the format 3 vectors: a reader needs his private key, so it is published
+!dave

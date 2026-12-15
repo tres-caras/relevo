@@ -486,5 +486,30 @@ class McpServerTest(World2):
         self.assertEqual(c.call("ping", {})["result"], {})
 
 
+
+@unittest.skipUnless(__import__("shutil").which("age"), "age is not installed")
+class McpEncryptTest(World2):
+    MAILBOX_FILE = ("relevo-mailbox: 2\nid: %s\nformat: 2\n" % MAILBOX_ID).encode()
+
+    def test_mcp_30_encrypt_is_in_the_dialog_and_the_message_arrives_encrypted(self):
+        c = Client(self.env("alice"), answer={"action": "accept", "content": {"send": True}})
+        self.addCleanup(c.close)
+        out, err = c.tool("relevo_send", to="bob", level="notify", body="solo bob\n", encrypt=True)
+        self.assertFalse(err, out)
+        self.assertIn("format 3, encrypted", out)
+        self.assertIn("Encrypted: yes", c.elicited[0]["message"])
+        mid = out.split()[1]
+        md = self.git(self.remote, "show", "main:msg/bob/%s.md" % mid)
+        self.assertNotIn("solo bob", md)
+        r = Client(self.env("bob"))
+        self.addCleanup(r.close)
+        out, _ = r.tool("relevo_inbox")
+        self.assertIn("solo bob", out)
+        self.assertIn('encrypted="yes"', out)
+        bad, err = c.tool("relevo_send", to="bob", level="notify", body="x\n", encrypt="yes")
+        self.assertTrue(err)
+        self.assertEqual(len(c.elicited), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

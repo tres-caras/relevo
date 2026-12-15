@@ -199,17 +199,23 @@ many are left; `/relevo:inbox` shows them 20 at a time.
 - A key was lost or someone leaves: `relevo revoke <name>`. Everyone's plugin stops
   accepting that key at the next check and never accepts it again.
 
-## 8. What not to send
+## 8. What not to send, and encrypting
 
-Messages are not encrypted. Everyone with access to the mailbox reads every message, and
-so do the git host and the administrators of the account it lives in. They also stay in the
-git history after the files are deleted. Don't send passwords, tokens, customer data or
-anything you wouldn't commit to a shared repository. The limits are listed in the
-[README](../README.md#limits-said-plainly).
+Format 2 messages are not encrypted. Everyone with access to the mailbox reads every
+message, and so do the git host and the administrators of the account it lives in. They
+also stay in the git history after the files are deleted. Don't send passwords, tokens,
+customer data or anything you wouldn't commit to a shared repository. The limits are
+listed in the [README](../README.md#limits-said-plainly).
 
-For a trial, a private mailbox only the two of you can read, plus that rule, is enough.
-Encrypting messages is proposed, with its costs, in [encryption.md](encryption.md); it is
-not implemented.
+To encrypt, both of you install [age](https://age-encryption.org) (`brew install age`).
+Then `relevo send --encrypt` (or "send it encrypted" to `/relevo:send`) encrypts the text to
+your colleague's key: only they can read it. To encrypt everything, set `format: 3` in
+`.relevo/mailbox` and, each of you, `relevo set min_format 3`. Two things to know:
+
+- age reads the private key file, not the ssh-agent. If your key has a passphrase (step 1),
+  encrypted messages wait until you run `relevo inbox` in a terminal, which asks for it.
+- Who writes to whom, when and roughly how much stays visible, and old messages are only as
+  safe as the key: [encryption.md](encryption.md) has the details and the costs.
 
 ## Stopping
 

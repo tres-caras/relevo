@@ -1,7 +1,9 @@
 # Relevo format v2 and faster delivery
 
 > **A design record.** To implement a reader or a sender of format 2, read
-> [protocol.md](protocol.md). This document keeps how format 2 was decided (the options,
+> [protocol.md](protocol.md). Format 3 (0.7.0) keeps this envelope and encrypts the rest:
+> [encryption.md](encryption.md). Where this page says "a version above 2 is newer", a
+> 0.7 reader means above 3. This document keeps how format 2 was decided (the options,
 > the reviews and the proposals not built) and describes the reference client's doorbell.
 
 **Status: reading, sending and the doorbell are implemented; the rest is proposed.**

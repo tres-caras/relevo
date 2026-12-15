@@ -4,7 +4,7 @@ A mailbox in git that lets the coding agents of different people pass messages t
 other: Claude Code with the plugin, Codex or any other agent through the MCP server. All
 checks run on the receiving side.
 
-> **Status: v0.6, early stage.** It works, and a first pilot with colleagues is being set
+> **Status: v0.7, early stage.** It works, and a first pilot with colleagues is being set
 > up ([pilot.md](docs/pilot.md)). It hasn't had an outside security review yet. Read the
 > limits below before you use it for anything that matters.
 >
@@ -35,6 +35,9 @@ the person who receives:
 - **Two levels: `notify` and `suggest`.** There is no `act` level. Claude Code has no way to
   enforce one today, so it would only be a label.
 - **Fail closed.** If something can't be verified, the message is not shown.
+- **Encrypted if you want it.** Format 3 encrypts the text to the recipient's SSH keys
+  with [age](https://age-encryption.org): only they can read it, and the mailbox is still
+  just a git repository ([docs/encryption.md](docs/encryption.md)).
 
 ## Any agent: a protocol, not only a plugin
 
@@ -42,8 +45,9 @@ The rules don't depend on Claude. [docs/protocol.md](docs/protocol.md) writes th
 any agent: the mailbox, the message, how a receiver verifies it, how it is shown to a model,
 what the agent must and must not do with it, and how sending needs the person. Around it:
 
-- **Test vectors** ([conformance/](conformance/README.md)): 57 cases, from a good message to
-  a replay from another mailbox, with the outcome each one must get. Two implementations
+- **Test vectors** ([conformance/](conformance/README.md)): 72 cases, from a good message to
+  a replay from another mailbox or a ciphertext copied into someone else's message, with the
+  outcome each one must get. Two implementations
   agree on all of them: the reference client, and one written by another agent (Codex) in
   JavaScript from the protocol text alone. Its notes on what the text left open are in
   [conformance/independent/NOTES.md](conformance/independent/NOTES.md).
@@ -91,7 +95,8 @@ other messages:
    `id`, `created`, `expires`, `level`) and a text body of up to 7,000 characters. That is
    format 1. In format 2 the file is `msg/<recipient>/<id>.md`, its header also names the
    mailbox, and its signature sits next to it ([docs/format-v2.md](docs/format-v2.md)); a
-   new mailbox set up with the guide uses format 2.
+   new mailbox set up with the guide uses format 2. Format 3 is format 2 with the level,
+   `re` and the text encrypted to the recipient's keys ([docs/encryption.md](docs/encryption.md)).
 2. The sender adds it (in format 2, with its `.sig`) in a commit signed with their SSH key
    and pushes. Sending takes data
    off the machine, so `/relevo:send` can only be started by the person (Claude can't
@@ -133,11 +138,20 @@ nothing in the mailbox ever runs on your machine.
 
 ### Limits, said plainly
 
-1. **No confidentiality per message.** Git gives none: everyone who can read the mailbox
-   reads every message, and so does the git host. So does anyone who later gets a copy of
-   the repository. Don't send secrets, customer data or anything you wouldn't put in a
-   shared repository. Encrypting the text to its recipient is proposed, not implemented:
-   [docs/encryption.md](docs/encryption.md) says what it would and would not hide.
+1. **In the clear unless encrypted.** Formats 1 and 2 have no confidentiality: everyone
+   who can read the mailbox reads every message, and so does the git host, and anyone who
+   later gets a copy of the repository. Format 3 (`relevo send --encrypt`, or `format: 3`
+   in `.relevo/mailbox` for everyone) encrypts the level, the `re` and the text to the
+   recipient's SSH keys with `age`: only the recipient's private key opens it, not the
+   sender's, not the host's. What it still shows, to everyone who can read the mailbox:
+   **who** wrote to **whom**, **when**, how often, and the **size** in steps of 512 bytes.
+   What it does not protect: **old messages once a key leaks** (the ciphertext stays in
+   the history; there is no forward secrecy), a future quantum computer reading today's
+   copy, and the text once it reaches the receiver's session. Lose the key and the
+   messages encrypted to it are gone. A key with a passphrase can only decrypt at a
+   terminal (`relevo inbox`); hardware and ECDSA keys can't receive encrypted messages.
+   Details: [docs/encryption.md](docs/encryption.md). Until your team uses format 3, don't
+   send secrets, customer data or anything you wouldn't put in a shared repository.
 2. **Replay, reordering and suppression are possible.** Anyone with write access can delete
    messages, delay them or push them in a different order. Git does not prevent it and
    Relevo can't either. Each receiver remembers the ids it already processed, so the same
@@ -224,7 +238,8 @@ on-call), and a recipe to try each one on a single machine, see
 [docs/use-cases.md](docs/use-cases.md).
 
 **Requirements:** git 2.34 or later (SSH signing), OpenSSH with `ssh-keygen -Y`, Python 3.9
-or later. Tested on macOS with git 2.50, OpenSSH 10.2 and Python 3.14, with the mailbox
+or later; for encrypted messages, [age](https://age-encryption.org) 1.1 or later
+(`brew install age`, `apt install age`). Tested on macOS with git 2.50, OpenSSH 10.2 and Python 3.14, with the mailbox
 both in a local folder and in a private GitHub repository over SSH. With GitHub, a send
 took about 5 seconds and a check about 3, and four sends started at the same moment all
 got through. Windows is not supported yet.
@@ -251,7 +266,9 @@ In your terminal (`plugins/relevo/bin/relevo`):
 | `relevo set delivery notice\|full` | `notice`: the hook only says who wrote; read the text with `/relevo:inbox`. |
 | `relevo set trigger prompt\|doorbell` | `doorbell`: open sessions watch `RELEVO_HOME/ring` and fetch when it changes. |
 | `relevo ring` | Rings the doorbell. It carries nothing: it only brings the next fetch forward. |
-| `relevo set min_format 2` | Refuse format 1 messages from now on (only goes up). |
+| `relevo set min_format 2\|3` | Refuse format 1 messages from now on; with 3, everything not encrypted (only goes up). |
+| `relevo set decrypt_key <path>` | The private key file to decrypt format 3 with, when it isn't the file next to your signing key. |
+| `relevo send --encrypt` | Encrypt this message to the recipient's keys (format 3), even if the mailbox doesn't ask for it. |
 | `relevo reset-mailbox-id` | Pins a new mailbox id after your team changed it, once you typed the new one. |
 
 ## Tests
@@ -266,7 +283,10 @@ happy path and the attacks: unsigned messages, unknown keys, a signer pretending
 someone else, a key smuggled into `allowed_signers`, revocation (including a force-push
 that tries to undo it), tampering, expiry, `level: act`, fake delimiters, symlinks, merge
 commits, stale clones, a git server that writes hostile error text, floods of pending
-or held messages, and long messages.
+or held messages, and long messages. For format 3: that the text is not in the
+repository, that each copy of a 1:n send opens only for its reader, that a key only in the
+mailbox's list is never encrypted to, and that a ciphertext re-signed by someone else is
+rejected. Those tests need `age`; without it they are skipped.
 
 ## Prior art
 
@@ -287,7 +307,11 @@ Version 0.2 reads it (format 2 under `msg/`, the mailbox id, the doorbell). Vers
 sends it, once your team sets `format: 2` in `.relevo/mailbox` through a reviewed pull request;
 until then it sends format 1. Polling and an opt-in wake are proposed and not implemented.
 
-Encrypted messages: [docs/encryption.md](docs/encryption.md), a proposal, not implemented.
+Version 0.7 encrypts: format 3 seals the level, `re` and text with age to the recipient's
+SSH keys, signed after encrypting and bound to its envelope ([docs/encryption.md](docs/encryption.md)).
+A team turns it on for everyone with `format: 3` in `.relevo/mailbox`; each person can
+refuse the clear with `relevo set min_format 3`. Not done yet: a separate decryption key
+for people whose only keys are hardware or ECDSA keys.
 
 Version 0.4 adds the agent-independent protocol (a draft, version 1), its test vectors, the
 MCP server and sending to several people at once. What it needs most now is a pilot between

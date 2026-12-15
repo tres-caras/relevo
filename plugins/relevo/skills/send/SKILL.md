@@ -27,6 +27,10 @@ RELEVO_EOF
 ```
 
    When it answers a message, add `--re <that id>` after the level.
+   If the user asked for it to be encrypted (only the recipient can read it), add `--encrypt`. A
+   mailbox in format 3 encrypts every message anyway. If encryption is not possible (the recipient
+   has no key it can be encrypted to), the command says so and sends nothing: never resend it
+   without `--encrypt` unless the user says so.
 
    Use a different delimiter if the text contains a line that is exactly `RELEVO_EOF`.
    The permission prompt for that call is the user's approval: do not try to bypass it.

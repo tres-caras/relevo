@@ -8,7 +8,8 @@ agent, can be checked against them.
 conformance/
   vectors/*.json        one case each: mailbox files, receiver, expected outcomes
   keys/                 the TEST keys that signed them (published on purpose; never reuse)
-  make_vectors.py       writes vectors/ (Ed25519 signatures are deterministic)
+  make_vectors.py       writes vectors/ (Ed25519 signatures are deterministic; age
+                        encryption is not, so the format 3 vectors change on every run)
   run.py                runs every vector against a reader command
   adapters/reference.py the reference client (plugins/relevo/bin/relevo) as a reader
   independent/          a reader written from docs/protocol.md alone, by another agent
@@ -22,7 +23,8 @@ python3 conformance/run.py -- python3 conformance/adapters/reference.py
 python3 conformance/run.py -- node conformance/independent/relevo-verify.mjs
 ```
 
-Needs `git`, `ssh-keygen` (OpenSSH 8.2 or later) and Python 3.
+Needs `git`, `ssh-keygen` (OpenSSH 8.2 or later) and Python 3; the format 3 vectors
+(encrypted) also need [age](https://age-encryption.org) 1.1 or later.
 
 ## A vector
 
@@ -44,6 +46,10 @@ Needs `git`, `ssh-keygen` (OpenSSH 8.2 or later) and Python 3.
 ```
 
 - `receiver.mailbox_pin` is absent when the receiver has none pinned.
+- `receiver.min_format`, when present, is the receiver's floor (section 5.2).
+- `receiver.decrypt_key`, when present, is the receiver's SSH private key (OpenSSH format,
+  no passphrase), to decrypt format 3 with. It is the TEST key `keys/dave`, published on
+  purpose. When it is absent the receiver has no key it can decrypt with.
 - `mailbox.files` is the whole tree at the tip, with git modes (`100644`, `100755`,
   `120000` for a symlink, whose content is the link target).
 - `expect.messages` has one entry per `.md` file, or badly named file, under `msg/<me>/`,
@@ -70,6 +76,7 @@ Outcome | Meaning
 `expired` | good, but past its expiry: never shown
 `held` | good signature by a key the receiver does not trust (yet): kept, never shown
 `newer` | good envelope and signature, newer format: the person is told to update
+`locked` | good format 3 message, but the receiver has no key it can decrypt with here: kept, never shown
 `rejected` | with one reason code, below
 
 Reason | Step of section 5
@@ -85,10 +92,15 @@ Reason | Step of section 5
 `not-for-me` | 5: `to` is not the receiver
 `other-mailbox` | 5: `mailbox` is not the receiver's pin
 `id-mismatch` | 5: `id` is not the file name
-`bad-header` | 7: after the envelope, not exactly `created`, `level`, an optional `re`, `---`
-`bad-level` | 7: a level other than `notify` or `suggest`
+`bad-header` | 7: after the envelope, not exactly `created`, `level`, an optional `re`, `---` (format 3: `created`, `---`)
+`bad-level` | 7, 11: a level other than `notify` or `suggest` (format 3: inside the sealed text)
 `future-created` | 8: `created` more than 5 minutes after `now`
 `bad-expiry` | 8: `expires` not after `created`, or more than 30 days after it
+`below-min-format` | 2: the version is below the receiver's `min_format`
+`bad-ciphertext` | 7, 10: format 3: not one age file in ASCII armor, or age can't decrypt it
+`not-for-my-key` | 10: format 3: none of the receiver's keys opens it
+`bad-sealed` | 11: format 3: the decrypted text is not a sealed text (section 4.1)
+`sealed-mismatch` | 11: format 3: the sealed `mailbox`, `from`, `to` or `id` differs from the envelope
 
 The first failing step decides, in the order of section 5.
 

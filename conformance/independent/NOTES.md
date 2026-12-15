@@ -84,3 +84,85 @@ Runner final line: `57/57 vectors passed`
   The reader applies the regex to `re` just as it does to `id`. The text gives
   no separate calendar or chronology check for the reply target. The conformance
   README's `bad-header` description still omits the optional line.
+
+## Round 6: version 3 (encrypted) and `min_format`
+
+Runner final line: `72/72 vectors passed`
+
+What the reader now does:
+
+- Step 2: after the envelope parses, a receiver `min_format` above the version gives
+  `rejected/below-min-format`, before the signature is checked. A non-integer floor is a
+  reader error.
+- Step 6: only versions above 3 are `newer` or `expired` without further parsing.
+- Step 7, version 3: `created`, then `---` (`bad-header` otherwise, as the README's row
+  says); then the armor: `-----BEGIN AGE ENCRYPTED FILE-----`, one or more lines of 1 to 64
+  characters from `[A-Za-z0-9+/=]`, `-----END AGE ENCRYPTED FILE-----`, a final LF and
+  nothing after it (`bad-ciphertext` otherwise).
+- Steps 8 and 9 as for version 2. An expired version 3 message is decided before any key
+  is written or age is run.
+- Step 10: the receiver's `decrypt_key` goes to a mode-0600 file in a fresh temporary
+  directory. `ssh-keygen -y -P '' -f <key>` must succeed and give `ssh-ed25519` or
+  `ssh-rsa`. If it does not, or there is no key, or `age` is not on PATH, the result is
+  `locked`. Otherwise the armor alone goes to `age -d -i <key>` on stdin. If age prints
+  the line `age: error: no identity matched any of the recipients`, the result is
+  `not-for-my-key`. Any other failure is `bad-ciphertext`. age's stderr is only matched,
+  never printed.
+- Step 11: anything after the first NUL must be NUL, and the text before it must be
+  strict UTF-8 (`bad-sealed` otherwise). The header must be `relevo: 3`, then `mailbox`,
+  `from`, `to` and `id` with the envelope grammars, a `level: ` line, an optional
+  `re: <id>`, then `---`, with no CR in any header line (`bad-sealed` otherwise). Then the
+  four fields are compared with the envelope (`sealed-mismatch`), and then the level value
+  is checked (`bad-level`). The accepted body is the sealed body after section 6.4 cleaning.
+
+Gaps, ambiguities and how the reader resolved them:
+
+- **Reason codes for step 7, version 3 (§5.7 and README).** §5.7 only says "rejected". The
+  README splits the cases: a bad `created` or `---` is `bad-header`, and a bad armor is
+  `bad-ciphertext`. The reader follows the README. A CR on an armor line, a missing final
+  LF and trailing text all count as armor errors.
+- **Armor alphabet (§4.1).** The text says "1 to 64 base64 characters" and doesn't say
+  whether `=` counts. The reader allows `=` anywhere on the line. age's own armor rules
+  are stricter: every line but the last has exactly 64 columns, and padding goes only at
+  the end. Ciphertext that passes §4.1 but not age becomes `bad-ciphertext` at step 10.
+- **Which age error is "not for my key" (§5.10).** §5.10 separates "no key of the
+  receiver's opens it" from "malformed, tampered", but doesn't say how a reader tells them
+  apart. The protocol doesn't name the age error line; the task brief supplied it. A file
+  whose recipient stanza for this key was tampered with may produce some other error and
+  become `bad-ciphertext`. A file with no SSH stanzas at all becomes `not-for-my-key`.
+- **How to detect `locked` (§5.10, README `decrypt_key`).** "A type age can't decrypt with,
+  a passphrase" is not tied to a test. The reader runs `ssh-keygen -y` with an empty
+  passphrase and checks the key type. Neither document says what happens when
+  `decrypt_key` is present but is not a valid private key. The reader treats that as
+  `locked` and doesn't halt. I checked by hand that an ECDSA key, a key with a passphrase
+  and a PATH without age each give `locked`.
+- **Level outside `notify`/`suggest` inside the sealed text (§§4.1, 5.11 and README).**
+  The §4.1 template writes the level as `<notify | suggest>`, so `level: act` could be
+  "not a sealed text" (`bad-sealed`). §5.11 says only "rejected", and the README's
+  `bad-level` row cites step 7 only. Vector 68 expects `bad-level`. I saw that expectation
+  in the runner's failure listing before writing step 11, so this choice was not made from
+  the text alone. The reader mirrors version 2: a malformed `level: ` prefix is
+  `bad-sealed`, and a well-formed line with another value is `bad-level`. It checks the
+  value after the envelope comparison, in the order §5.11 lists them.
+- **Grammar error or mismatch in the sealed fields (§§4.1, 5.11).** The template writes
+  `mailbox: <the envelope's mailbox>`, so any difference could be read as a mismatch. The
+  reader checks each field's grammar first (`bad-sealed`) and compares only valid values
+  (`sealed-mismatch`).
+- **Strictness of the sealed header (§4.1).** "Parses strictly" doesn't repeat §4's rules
+  on line endings: LF only, a CR makes the line not match, and a file may end right after
+  `---`. The reader applies §4's rules. The text also doesn't say whether a BOM, or a
+  `relevo:` value other than `3`, is "not a sealed text". The reader treats both as
+  `bad-sealed`.
+- **`min_format` values (§5.2, §5 "Replay", README).** The allowed values are not stated:
+  an integer, at least 2, and what to do with an invalid floor. The reader rejects a
+  non-integer floor as a reader error. With a floor of 4 or more it rejects version 3 as
+  `below-min-format`. It never applies the floor to the `newer` decision, because step 2
+  only compares "below".
+- **Outputs the snapshot can't carry (§§5.10, 6.3).** `locked` must be "decided again when
+  what made it locked changes", and §6.3 puts "came encrypted" in the delimiter. The CLI
+  answer has no field for either, as with the earlier stateful points.
+
+Follow-up after a review (made by the session that owns the change, not from the spec
+alone): a sealed text whose first five lines are well-formed `key: value` lines but not the
+expected ones (for example `relevo: 4`, or a `mailbox` value that is not 32 hex) is now
+`sealed-mismatch`, not `bad-sealed`. §5.11 now says what "well-formed" means.

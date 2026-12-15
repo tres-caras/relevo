@@ -28,6 +28,7 @@ REASONS = [  # (start of the client's reason text, protocol reason code); first 
     ("file larger than", "too-large"),
     ("signature larger than", "too-large"),
     ("not valid UTF-8", "bad-envelope"),
+    ("format 2 is refused here", "below-min-format"),
     ("first line is not", "bad-envelope"),
     ("format ", "bad-envelope"),
     ("malformed envelope", "bad-envelope"),
@@ -45,6 +46,11 @@ REASONS = [  # (start of the client's reason text, protocol reason code); first 
     ("level is not allowed", "bad-level"),
     ("created in the future", "future-created"),
     ("expires must be after created", "bad-expiry"),
+    ("the body is not one age file", "bad-ciphertext"),
+    ("the encrypted text could not be decrypted", "bad-ciphertext"),
+    ("not encrypted to your key", "not-for-my-key"),
+    ("the encrypted text was written for another message", "sealed-mismatch"),
+    ("the encrypted text is malformed", "bad-sealed"),
 ]
 
 
@@ -98,6 +104,13 @@ def main():
         cfg_data = {"remote": "file:///nonexistent", "me": r["me"], "signing_key": "unused", "branch": "main"}
         if "mailbox_pin" in r:
             cfg_data["mailbox_id"] = r["mailbox_pin"]
+        if "min_format" in r:
+            cfg_data["min_format"] = r["min_format"]
+        if "decrypt_key" in r:   # format 3: the receiver's private key, to decrypt with
+            key = home / "decrypt_key"
+            key.write_text(r["decrypt_key"])
+            key.chmod(0o600)
+            cfg_data["decrypt_key"] = str(key)
         (home / "config.json").write_text(json.dumps(cfg_data))
         (home / "pinned_allowed_signers").write_text(r["pinned_allowed_signers"])
         (home / "revoked_keys").write_text(r["local_revoked_keys"])
@@ -129,6 +142,8 @@ def main():
             out[name(key)] = {"outcome": "expired", "reason": None}
         for key in res.newer:
             out[name(key)] = {"outcome": "newer", "reason": None}
+        for key, _ in res.locked:
+            out[name(key)] = {"outcome": "locked", "reason": None}
         print(json.dumps({"halt": False, "messages": out}))
 
 

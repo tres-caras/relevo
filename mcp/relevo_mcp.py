@@ -27,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-SERVER_VERSION = "0.6.1"
+SERVER_VERSION = "0.7.0"
 HERE = Path(__file__).resolve().parent
 RELEVO = os.environ.get("RELEVO_BIN") or str(HERE.parent / "plugins" / "relevo" / "bin" / "relevo")
 PRINCIPAL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -75,6 +75,9 @@ TOOLS = [
                          "body": {"type": "string", "description": "the message, at most 7000 characters"},
                          "re": {"type": "string", "description": "when this answers a Relevo message: "
                                 "that message's id (the id attribute shown with it)"},
+                         "encrypt": {"type": "boolean", "description": "encrypt the text so only the "
+                                     "recipient can read it (format 3), even if the mailbox does not ask for "
+                                     "it; a mailbox that asks for format 3 encrypts every message anyway"},
                      }},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
 ]
@@ -273,6 +276,9 @@ def tool_inbox(peer, args):
 
 def tool_send(peer, args, call_id=None):
     to, level, body, re_id = args.get("to"), args.get("level"), args.get("body"), args.get("re")
+    encrypt = args.get("encrypt", False)
+    if not isinstance(encrypt, bool):
+        return text("Not sent: `encrypt` must be true or false.", True)
     if re_id is not None and not (isinstance(re_id, str) and ID_RE.fullmatch(re_id)):
         return text("Not sent: `re` must be the id of the message being answered, like "
                     "20261209T161523Z-0ef6662afa9bf756.", True)
@@ -300,8 +306,10 @@ def tool_send(peer, args, call_id=None):
                     "are allowed). Remove them and try again.", True)
     result = peer.request("elicitation/create", {
         "message": ("Relevo: send this message, signed with your key?\n\n"
-                    "To: %s\nLevel: %s\n%s\n%s" % (", ".join(names), level,
-                                                   "Answers: %s\n" % re_id if re_id else "", body)),
+                    "To: %s\nLevel: %s\n%s%s\n%s" % (", ".join(names), level,
+                                                     "Answers: %s\n" % re_id if re_id else "",
+                                                     "Encrypted: yes, only the recipient can read it\n"
+                                                     if encrypt else "", body)),
         "requestedSchema": {
             "type": "object",
             "properties": {"send": {"type": "boolean", "title": "Send it",
@@ -315,7 +323,8 @@ def tool_send(peer, args, call_id=None):
     if not isinstance(result, dict) or result.get("action") != "accept" or \
             not isinstance(content, dict) or content.get("send") is not True:
         return text("Not sent: your user did not confirm it.")
-    rc, out = run_relevo(["send", "--to", to, "--level", level] + (["--re", re_id] if re_id else []),
+    rc, out = run_relevo(["send", "--to", to, "--level", level] + (["--re", re_id] if re_id else [])
+                         + (["--encrypt"] if encrypt else []),
                          stdin=body.encode("utf-8"), timeout=180)
     return text(out or ("Sent." if rc == 0 else "Not sent."), rc != 0)
 

@@ -211,9 +211,9 @@ class TestV2Verification(World2):
 
     def test_newer_version_is_not_delivered(self):
         marker = self.marker()
-        mid = self.put2("alice", "bob", "alice", version=3, body=marker)
+        mid = self.put2("alice", "bob", "alice", version=4, body=marker)
         out = self.assert_blocked(
-            mid, marker, "format 3 needs a newer Relevo", status="newer"
+            mid, marker, "format 4 needs a newer Relevo", status="newer"
         )
         self.assertIn("need a newer Relevo", (out or {}).get("systemMessage", ""))
         self.assert_blocked(mid, marker, status="newer")
@@ -221,7 +221,7 @@ class TestV2Verification(World2):
     def test_newer_version_for_other_mailbox_has_no_update_notice(self):
         marker = self.marker()
         mid = self.put2(
-            "alice", "bob", "alice", version=3, mailbox=OTHER_ID, body=marker
+            "alice", "bob", "alice", version=4, mailbox=OTHER_ID, body=marker
         )
         out = self.assert_blocked(mid, marker, "signed for another mailbox")
         self.assertNotIn(
