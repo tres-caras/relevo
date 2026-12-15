@@ -1017,7 +1017,9 @@ def open_sealed(ctx, head):
     if rc != 0:
         if err == "age: error: no identity matched any of the recipients":
             raise Reject("not encrypted to your key", head["from"])
-        if interactive:   # the passphrase was not given, or was wrong: nothing is decided
+        if interactive and "passphrase" in err:
+            # not given, or wrong: nothing is decided, and the next `relevo inbox` asks again
+            head["retry"] = True
             return None
         raise Reject("the encrypted text could not be decrypted", head["from"])
     if len(plain) > MAX_FILE_BYTES:
@@ -1032,12 +1034,7 @@ def recipient_keys(cfg, tip, to):
     only in the mailbox's list is never used: any writer could add one."""
     pinned, _, _ = parse_signers(cfg.pinned.read_bytes().decode("utf-8", "replace") if cfg.pinned.is_file() else "")
     current, _, _ = parse_signers(read_blob(cfg.mailbox, tip, ALLOWED_PATH) or "")
-    revoked = set()
-    if cfg.revoked.is_file():
-        revoked.update(parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace"))[0])
-    text = read_blob(cfg.mailbox, tip, REVOKED_PATH)
-    if text is not None:
-        revoked.update(parse_revoked(text)[0])
+    revoked = known_revocations(cfg, tip)
     cur = set(current)
     trusted = [(t, b) for p, t, b in pinned if p == to and (p, t, b) in cur and (t, b) not in revoked]
     usable = [k for k in trusted if k[0] in AGE_KEY_TYPES]
@@ -1049,6 +1046,32 @@ def recipient_keys(cfg, tip, to):
         raise Fail("you have no trusted key for %s to encrypt to: it must be in your pinned signers (`relevo "
                    "trust`) and in the mailbox's .relevo/allowed_signers, and not revoked. Nothing was sent." % to)
     return usable
+
+
+def known_revocations(cfg, tip):
+    """Every revocation this client knows of, for choosing whom to encrypt to. Fails closed,
+    as a receiver does (protocol.md, section 3.3): a missing or invalid local list, or a
+    mailbox list that exists but can't be read, stops the send instead of counting as
+    "nothing revoked". What the mailbox adds is kept in the local list, which only grows, so
+    a writer who later deletes a revocation can't make a sender encrypt to that key again."""
+    if not cfg.revoked.is_file():
+        raise Fail("your local revocation list %s is missing; not encrypting to anyone. Nothing was sent."
+                   % cfg.revoked)
+    local, bad = parse_revoked(cfg.revoked.read_bytes().decode("utf-8", "replace"))
+    if bad:
+        raise Fail("your local revocation list has an invalid line; not encrypting to anyone. Nothing was sent.")
+    where = path_state(cfg.mailbox, tip, REVOKED_PATH)
+    if where != "absent":
+        text = read_blob(cfg.mailbox, tip, REVOKED_PATH) if where == ("100644", "blob") else None
+        remote, bad = parse_revoked(text) if text is not None else ([], ["unreadable"])
+        if bad:
+            raise Fail("the mailbox's revoked_keys can't be read or has an invalid line, so Relevo can't tell "
+                       "which keys are revoked; not encrypting to anyone. Nothing was sent.")
+        merged = local + [k for k in remote if k not in local]
+        if merged != local:
+            atomic_write(cfg.revoked, "".join("%s %s\n" % k for k in merged))
+            local = merged
+    return set(local)
 
 
 def seal(cfg, keys, plain):
@@ -1124,7 +1147,7 @@ def verify_v2(ctx, cand):
             h.pop("sealed", None)
             return {"locked": ctx.decrypt["problem"] or "the passphrase was not given", "id": h["id"],
                     "from": frm, "signer": signer, "expires": h["expires"], "expires_ts": h["expires_ts"],
-                    "expired": False}
+                    "expired": False, "retry": h.get("retry", False)}
     h.pop("sealed", None)
     return h
 
@@ -1495,6 +1518,8 @@ def check_mailbox(cfg, state, tip, now, only=None, limit=None, deadline=None, sk
         if "locked" in msg:
             # Verified but encrypted with no way to open it here: it waits, unread and unshown,
             # until what decides that changes (format-3 inputs) or it expires.
+            if msg.get("retry"):   # a passphrase not given at a terminal: checked again next time
+                extra = dict(extra, inputs=None)
             record(state, key, "locked", msg["signer"], msg["locked"], now, expires_ts=msg["expires_ts"], **extra)
             res.locked.append((key, msg["locked"]))
             continue

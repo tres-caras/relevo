@@ -232,6 +232,23 @@ class TestEncrypted(SendWorld):
         self.assertNotIn(b"no para 0.6", p.stdout)
         self.assertIn(b"newer Relevo", p.stdout)
 
+    def test_v3_16_a_revocation_seen_once_is_never_encrypted_to_again(self):
+        self.set_format(3)
+        with open(self.keys["bob"] + ".pub") as fh:
+            t, b = fh.read().split()[:2]
+        self.forge({".relevo/revoked_keys": ("100644", ("%s %s\n" % (t, b)).encode())})
+        self.send_fails("alice", "no trusted key for bob")
+        self.assertIn(b, (self.tmp / "alice" / "revoked_keys").read_text())   # kept locally
+        self.forge({".relevo/revoked_keys": ("100644", b"")})                  # a writer deletes it
+        self.send_fails("alice", "no trusted key for bob")
+
+    def test_v3_17_an_unreadable_revocation_list_stops_encrypting(self):
+        self.set_format(3)
+        self.forge({".relevo/revoked_keys": ("100644", b"ssh-ed25519 not-base64!!\n")})
+        self.send_fails("alice", "revoked_keys", "Nothing was sent")
+        self.forge({".relevo/revoked_keys": ("100644", b"x" * 300000)})
+        self.send_fails("alice", "revoked_keys", "Nothing was sent")
+
     def test_v3_15_status_and_set_decrypt_key(self):
         st = self.cli("bob", "status").stdout
         self.assertIn("reads 1, 2 and 3", st)

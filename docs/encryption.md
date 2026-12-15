@@ -198,7 +198,8 @@ protocol.md, section 5, steps 1 to 11. What format 3 adds:
 for its passphrase on the terminal. The hook, the agent's shell and the MCP server have no
 terminal, so a key with a passphrase leaves encrypted messages locked there, and the
 person is told to run `relevo inbox` in a terminal: there age asks for the passphrase (once
-per message). The alternative is a Relevo key without a passphrase, readable only by you
+per message). A passphrase not given or mistyped decides nothing: the next `relevo inbox`
+asks again. Any other failure of age is a rejection, as without a passphrase. The alternative is a Relevo key without a passphrase, readable only by you
 (`chmod 600`): any program running as you can then read it, as it could already use an
 unlocked ssh-agent to sign as you (README, limit 5).
 
@@ -211,6 +212,10 @@ under that name that are
 - in the mailbox's current `.relevo/allowed_signers` (not removed), **and**
 - revoked nowhere the sender knows of (its local list and the mailbox's), **and**
 - of a type age can encrypt to (`ssh-ed25519`, `ssh-rsa`).
+
+Revocations fail closed, as for a receiver: an unreadable revocation list stops the send,
+and a revocation seen in the mailbox is kept in the local list, so a writer who deletes it
+later can't make the sender encrypt to that key again.
 
 A key that is only in the mailbox's list is never used. Any writer can add a line to the
 mailbox, so encrypting to it would let a writer read the messages meant for someone else;

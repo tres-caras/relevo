@@ -429,7 +429,10 @@ An agent host (the program around the model) that integrates Relevo:
   sees them: keys under `to` that are in the sender's pinned list **and** in the mailbox's
   current `.relevo/allowed_signers`, revoked nowhere the sender knows of, and of a type age
   can encrypt to (`ssh-ed25519`, `ssh-rsa`). A key that is only in the mailbox's list is
-  never used: any writer could add one under someone else's name. If no key qualifies,
+  never used: any writer could add one under someone else's name. Revocations are read as
+  a receiver reads them (section 3.3): a missing or invalid local list, or a mailbox list
+  that exists but can't be read, stops the send, and what the mailbox revokes is kept
+  locally for good. If no key qualifies,
   nothing is sent; there is no falling back to the clear. Encryption happens before
   signing, and the file, ciphertext included, must stay within 16384 bytes. A format it can't send stops
   sending ("update Relevo") without raising the floor: if the mailbox later goes back to a
